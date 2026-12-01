@@ -67,6 +67,7 @@ class K:
     A_EDIT_CHILDREN = to_uid(36)
     A_DELETE_ALL_CHILDREN = to_uid(37)
     A_EXPORT = to_uid(38)
+    A_REFRESH = to_uid(39)
 
     # System NodeTypes
     NT_NODE = to_uid(50)

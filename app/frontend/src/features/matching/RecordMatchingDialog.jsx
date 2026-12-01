@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Dialog, useBusy } from '../../components/Dialogs.jsx'
 import { BY_BADGE, Details, STATUS_BADGE, fmt } from './shared.jsx'
 import { matchingApi } from './api.js'
@@ -31,12 +31,14 @@ export default function RecordMatchingDialog({ node, onClose, onGo }) {
   const load = () => matchingApi.matchRecord(node.uid).then(setM).catch((e) => setErr(e.message))
   useEffect(() => { load() }, [node.uid])  // eslint-disable-line react-hooks/exhaustive-deps
   const others = useMemo(() => (m?.members || []).filter((x) => x.uid !== node.uid), [m, node.uid])
-  const act = (fn, text) => run(async () => { await fn(); setMsg(text); setMode(null); setOther(null); setComment(''); await load() })
+  const changed = useRef(false)   // a decision was made: the screen refreshes when the dialog closes
+  const close = () => onClose(changed.current)
+  const act = (fn, text) => run(async () => { await fn(); changed.current = true; setMsg(text); setMode(null); setOther(null); setComment(''); await load() })
   return (
-    <Dialog title={golden ? 'Matching · golden record' : 'Matching · source record'} help={HELP.record_matching} size="md" labelledBy="rmD" onClose={onClose} busy={busy || (!m && !err)} busyLabel="Working…"
+    <Dialog title={golden ? 'Matching · golden record' : 'Matching · source record'} help={HELP.record_matching} size="md" labelledBy="rmD" onClose={close} busy={busy || (!m && !err)} busyLabel="Working…"
       sub={<>{node.name} <span className="mono">{node.uid}</span>{m?.rule ? <> · Match Rule <strong style={{ color: 'var(--ink)' }}>{m.rule.name}</strong> ({m.rule.method})</> : null}</>}
       footer={<><span style={{ fontSize: 12, color: 'var(--ink-3)' }}>Decisions are Match Pairs with Status <em>Same entity</em> / <em>Not the same</em>; they take effect in the next Run Matching and are kept forever.</span>
-        <div className="r"><button className="btn" onClick={onClose}>Close</button></div></>}>
+        <div className="r"><button className="btn" onClick={close}>Close</button></div></>}>
       <div className="dbody mbody" style={{ gap: 12 }}>
         {err && <div className="error">{err}</div>}
         {msg && <div className="runbar ok">{msg}</div>}

@@ -26,6 +26,7 @@ resources:
                          --core_schema, "${resources.schemas.mdm_core.name}", --staging_schema, "${resources.schemas.mdm_staging.name}",
                          --export_schema, "${resources.schemas.mdm_export.name}", --export_volume, "${resources.volumes.exports.name}",
                          --demo, "{{job.parameters.demo}}", --app_name, "${var.app_name}",
+                         --service_principal, "${var.service_principal}",
                          --job_run_id, "{{job.run_id}}"]
         - task_key: load_pipeline
           depends_on: [{ task_key: init }]
@@ -153,6 +154,8 @@ resources:
                          --core_schema, "${resources.schemas.mdm_core.name}", --staging_schema, "${resources.schemas.mdm_staging.name}",
                          --export_schema, "${resources.schemas.mdm_export.name}", --export_volume, "${resources.volumes.exports.name}",
                          --target, "${bundle.target}",
+                         --service_principal, "${var.service_principal}", --sp_secret_scope, "${var.sp_secret_scope}",
+                         --sp_secret_key, "${var.sp_secret_key}",
                          --action, "{{job.parameters.action}}", --uid, "{{job.parameters.uid}}",
                          --user, "{{job.parameters.user}}", --options, "{{job.parameters.options}}",
                          --mode, "{{job.parameters.mode}}", --preview, "{{job.parameters.preview}}",

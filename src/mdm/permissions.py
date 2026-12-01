@@ -10,7 +10,7 @@ Levels, each including the ones before it:
   Modifier    + edits properties of unlocked nodes (not the Governance group)
   Supervisor  + locks / unlocks
   Manager     + adds children, changes the parent, deletes
-  Governor    + edits the Governance group (Owner, Steward)
+  Steward     + edits the Governance group (Owner, Steward) — called Governor before
   Admin       everything on every node (the admins group / MDM_ADMINS; cannot be granted per node)
 Every action has a Required Level; only users at or above it can run it.
 """
@@ -21,17 +21,17 @@ from dataclasses import dataclass, field
 
 from .uid import to_uid
 
-NONE, READER, MODIFIER, SUPERVISOR, MANAGER, GOVERNOR, ADMIN = range(7)
+NONE, READER, MODIFIER, SUPERVISOR, MANAGER, STEWARD, ADMIN = range(7)
 READ, MODIFY = READER, MODIFIER  # older names
 LEVEL_NAMES = {NONE: "Nothing", READER: "Reader", MODIFIER: "Modifier", SUPERVISOR: "Supervisor",
-               MANAGER: "Manager", GOVERNOR: "Governor", ADMIN: "Admin"}
+               MANAGER: "Manager", STEWARD: "Steward", ADMIN: "Admin"}
 LEVEL_BY_NAME = {v.lower(): k for k, v in LEVEL_NAMES.items()}
-LEVEL_BY_NAME.update({"none": NONE, "read": READER, "modify": MODIFIER})
+LEVEL_BY_NAME.update({"none": NONE, "read": READER, "modify": MODIFIER, "governor": STEWARD})   # older names
 # values of the PermissionLevels enum (Model / Enums); 1341/1342 were Read/Modify
 LEVEL_UIDS = {READER: to_uid(1341), MODIFIER: to_uid(1342), SUPERVISOR: to_uid(1343), MANAGER: to_uid(1344),
-              GOVERNOR: to_uid(1345), ADMIN: to_uid(1346)}
+              STEWARD: to_uid(1345), ADMIN: to_uid(1346)}
 LEVEL_BY_UID = {u: lvl for lvl, u in LEVEL_UIDS.items()}
-GRANTABLE = (READER, MODIFIER, SUPERVISOR, MANAGER, GOVERNOR)  # Admin comes from the admins group only
+GRANTABLE = (READER, MODIFIER, SUPERVISOR, MANAGER, STEWARD)  # Admin comes from the admins group only
 
 
 def level_of(value) -> int:
@@ -47,7 +47,7 @@ def level_of(value) -> int:
 
 
 def _granted(pn: dict) -> int:
-    return min(LEVEL_BY_UID.get((pn.get("properties") or {}).get("Level"), NONE), GOVERNOR)
+    return min(LEVEL_BY_UID.get((pn.get("properties") or {}).get("Level"), NONE), STEWARD)
 
 
 @dataclass

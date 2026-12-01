@@ -9,12 +9,12 @@ from __future__ import annotations
 from . import names
 from .matching.standardise import EMAIL_CLEANING, POSTCODE_CLEANING, phone_cleaning
 from .model import K, new_node
-from .permissions import LEVEL_UIDS, MANAGER, MODIFIER, READER, SUPERVISOR
+from .permissions import LEVEL_UIDS, MANAGER, MODIFIER, READER, STEWARD, SUPERVISOR
 from .uid import to_uid
 
 # The Required Level of each seeded action (only users at or above it can run it)
 ACTION_LEVELS = {
-    "add_child": MANAGER, "edit": MODIFIER, "delete": MANAGER, "lock": SUPERVISOR, "change_parent": MANAGER,
+    "add_child": MANAGER, "edit": MODIFIER, "refresh": READER, "delete": MANAGER, "lock": SUPERVISOR, "change_parent": MANAGER,
     "add_child_link": MANAGER, "edit_children": MODIFIER, "delete_all_children": MANAGER, "export": READER,
     "configure_load": MODIFIER, "load_children": MANAGER, "refresh_golden": MANAGER, "edit_rule": MANAGER,
     "run_export": MODIFIER, "edit_match_rule": MANAGER, "train_matching": MANAGER, "run_matching": MANAGER,
@@ -88,7 +88,8 @@ def system_nodes() -> list[dict]:
         _action(35, "Add Child Link", actions, "mdm.actions.add_child_link", "parentUID, linkUID, LinkType", "Children", "add_child_link", "sync"),
         _action(36, "Edit Children", actions, "mdm.actions.edit_children", "UID, Changes[]", "Children", "edit_children", "sync"),
         _action(37, "Delete All Child", actions, "mdm.actions.delete_all_children", "UID", "Children", "delete_all_children", "sync"),
-        _action(38, "Export", actions, "mdm.export.run", "UID, Format, ChildDepth, Balanced", "Self", "export", "sync"),
+        _action(38, "Download", actions, "mdm.export.run", "UID, Format, ChildDepth, Balanced", "Self", "export", "sync"),
+        _action(39, "Refresh", actions, "mdm.actions.refresh", "UID", "Self", "refresh", "sync"),
     ]
 
     # General (first) holds only UID and Name; the structural node fields come last, before Governance
@@ -102,7 +103,7 @@ def system_nodes() -> list[dict]:
     ]
     n += [
         _ntype(50, "Node", ntypes, "box", node_defs,
-               [K.A_CHANGE_PARENT, K.A_EDIT, K.A_LOCK, K.A_DELETE, K.A_EXPORT,
+               [K.A_CHANGE_PARENT, K.A_EDIT, K.A_LOCK, K.A_DELETE, K.A_EXPORT, K.A_REFRESH,
                 K.A_ADD_CHILD, K.A_EDIT_CHILDREN, K.A_DELETE_ALL_CHILDREN, K.A_ADD_CHILD_LINK]),
         _ntype(51, "Folder", ntypes, "folder", [], []),
         _ntype(52, "Ordered", ntypes, "hash", [_pd("Order", "Float", "Node", 98)], []),
@@ -222,7 +223,7 @@ def model_nodes() -> list[dict]:
         (1310, "LoadTypes", ["SCD1 (overwrite)", "Append"]),
         (1320, "Strategies", ["Source Priority", "Most Recent", "Custom"]),
         (1330, "LinkTypes", ["same_as", "related_to", "source"]),
-        (1340, "PermissionLevels", ["Reader", "Modifier", "Supervisor", "Manager", "Governor", "Admin"]),
+        (1340, "PermissionLevels", ["Reader", "Modifier", "Supervisor", "Manager", "Steward", "Admin"]),
         (1350, "ExportFormats", ["csv", "xlsx"]),
         (1360, "BalanceModes", ["none", "balanced"]),
         (1370, "DeleteModes", ["Soft delete", "Hard delete", "Keep"]),
@@ -292,6 +293,7 @@ def demo_nodes(source_catalog: str, source_schema: str) -> list[dict]:
                     allowed_child_types=[kna1_t["uid"]],
                     properties={"Table Name": f"{source_catalog}.{source_schema}.src_sap_kna1",
                                 "Keys": ["KUNNR"], "Load Mode": to_uid(1301), "Record Type": kna1_t["uid"],
+                                "Column Mapping": _one_to_one(kna1_t),
                                 "Name Expression": "KUNNR || ' · ' || NAME1", "Delete Mode": to_uid(1371),
                                 "Schedule": "0 2 * * *", "Run Golden After Load": True,
                                 "Expectations": ["KUNNR IS NOT NULL"]})
@@ -300,6 +302,7 @@ def demo_nodes(source_catalog: str, source_schema: str) -> list[dict]:
                        allowed_child_types=[acc_t["uid"]],
                        properties={"Table Name": f"{source_catalog}.{source_schema}.src_sfdc_account",
                                    "Keys": ["Id"], "Load Mode": to_uid(1301), "Record Type": acc_t["uid"],
+                                   "Column Mapping": _one_to_one(acc_t),
                                    "Name Expression": "Name", "Delete Mode": to_uid(1371),
                                    "Schedule": "0 2 * * *", "Run Golden After Load": True,
                                    "Expectations": ["Id IS NOT NULL"]})
@@ -386,10 +389,18 @@ def _rtype(num, name, parent, columns, group):
     return _ntype(num, name, parent, "file", [_pd(c, "String", group, 10) for c in columns], [], locked=False)
 
 
+def _one_to_one(record_t) -> list[str]:
+    """The demo Record Types have one property per source column, with the column's name: mapped 1:1."""
+    names = [d["name"] for d in record_t["properties"]["property_defs"]]
+    from .load import default_mapping
+    return default_mapping(names, names)
+
+
 def _table(num, name, parent, full_name, keys, record_t, name_expr, expectations):
     return new_node(num, name, [K.NT_TABLE], parent, max_child_depth=1, allowed_child_types=[record_t["uid"]],
                     properties={"Table Name": full_name, "Keys": keys, "Load Mode": to_uid(1301),
-                                "Record Type": record_t["uid"], "Name Expression": name_expr,
+                                "Record Type": record_t["uid"], "Column Mapping": _one_to_one(record_t),
+                                "Name Expression": name_expr,
                                 "Delete Mode": to_uid(1371), "Schedule": "0 2 * * *", "Run Golden After Load": True,
                                 "Expectations": expectations})
 
@@ -813,7 +824,35 @@ def upgrade_release(repo, seeds: list[dict], user: str = "mdm_init") -> list[str
     notes += upgrade_cleaning(repo, user)
     notes += rename_comparisons(repo, user)
     notes += upgrade_child_links(repo, user)
+    notes += rename_download(repo, user)
+    notes += rename_governor(repo, user)
     return notes
+
+
+def rename_governor(repo, user: str = "mdm_init") -> list[str]:
+    """The permission level Governor is called Steward: its enum value and the Permission nodes named after it
+    ("<group> · Governor"). The level itself (its UID) stays, so every grant keeps working."""
+    writes = []
+    lvl = repo.get(LEVEL_UIDS[STEWARD])
+    if lvl and lvl["name"] == "Governor":
+        writes.append(dict(lvl, name="Steward"))
+    for pn in repo.children(K.SYS_PERMISSIONS, limit=10_000):
+        if pn["name"].endswith(" · Governor"):
+            writes.append(dict(pn, name=pn["name"][: -len("Governor")] + "Steward"))
+    if writes:
+        repo.upsert(writes, user)
+        return [f"the permission level Governor is called Steward now ({len(writes)} node(s) renamed)"]
+    return []
+
+
+def rename_download(repo, user: str = "mdm_init") -> list[str]:
+    """The Self action that downloads a branch as CSV / Excel was called Export, like the Export nodes
+    (materialized views, views, files): it is Download now. A name changed by hand stays."""
+    a = repo.get(K.A_EXPORT)
+    if a and a["name"] == "Export":
+        repo.upsert([dict(a, name="Download")], user)
+        return ["the Self action Export is called Download now"]
+    return []
 
 
 def upgrade_child_links(repo, user: str = "mdm_init") -> list[str]:

@@ -8,7 +8,7 @@ Logged in mdm_core.mdm_log (activity match_train): version, records, accuracy ag
 
 import json
 
-from _common import log_sink, repo_for, setup
+from _common import catch_up_index, log_sink, repo_for, setup
 
 args, spark = setup("uid", "user", "activate", user="mdm_match_train", activate="false")
 from mdm import runlog  # noqa: E402
@@ -25,3 +25,4 @@ with runlog.activity(sink, "match_train", rule, "train", args.user, args.job_run
     res = mr.train(repo, rule, args.user, activate=args.activate.lower() == "true")
     lg.stats.update(res)
 print(json.dumps(res))
+catch_up_index(spark, args.catalog)

@@ -32,7 +32,8 @@ export function installBusyButtons() {
   }, true)
   const fetch0 = window.fetch.bind(window)
   window.fetch = (...args) => {
-    const b = source
+    const bgReq = args[1]?.headers?.['X-MDM-Background'] === '1'   // a preload is never a button's work
+    const b = bgReq ? null : source
     const p = fetch0(...args)
     if (b && b.isConnected) {
       busy(b, true)

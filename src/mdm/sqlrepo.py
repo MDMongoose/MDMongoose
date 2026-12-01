@@ -97,8 +97,25 @@ class SqlExecutor(ABC):
 STATS: contextvars.ContextVar = contextvars.ContextVar("mdm_sql_stats", default=None)
 
 
+# Per request (the app sets it for background requests): set when the browser cancelled the request; the next
+# statement that would reach the engine stops the request instead (answers from the cache still come).
+CANCEL: contextvars.ContextVar = contextvars.ContextVar("mdm_cancel", default=None)
+
+
+# Per request (the app sets it for X-MDM-Fresh: 1, the Refresh buttons): reads skip the app's cache and go to the
+# database; what they read replaces the cached answer.
+FRESH: contextvars.ContextVar = contextvars.ContextVar("mdm_fresh", default=False)
+
+
+class Cancelled(Exception):
+    """The request was cancelled by the browser; its remaining statements are not run."""
+
+
 def _timed(fn):
     def wrap(self, sql, params=None):
+        ev = CANCEL.get()
+        if ev is not None and ev.is_set():
+            raise Cancelled("the request was cancelled")
         stats = STATS.get()
         if stats is None:
             return fn(self, sql, params)
@@ -150,9 +167,14 @@ class CachingExecutor(SqlExecutor):
         self._last_read = 0.0
         self._watcher = None
 
-    def clear(self):
+    def clear(self, only=None):
+        """Empty the cache; `only`: a table name — drop just the reads that mention it."""
         with self._lock:
-            self._data.clear()
+            if only is None:
+                self._data.clear()
+            else:
+                for key in [k for k in self._data if only in k[0]]:
+                    del self._data[key]
 
     def _watch(self):
         while True:
@@ -183,12 +205,19 @@ class CachingExecutor(SqlExecutor):
             return
         self._checked = now
         try:
-            v = self.inner.query(f"DESCRIBE HISTORY {self.table} LIMIT 1")[0]["version"]
+            v = int(self.inner.query(f"DESCRIBE HISTORY {self.table} LIMIT 1")[0]["version"])
         except Exception:  # noqa: BLE001 - no history access: fall back to time-based expiry
             v = now
         if v != self._version:
             self._version = v
             self.clear()
+
+    def recent_version(self) -> int | None:
+        """The MDMNodes version seen by the last check, if that check is recent (node_index uses it to know
+        whether it is behind without a query of its own)."""
+        if isinstance(self._version, int) and time.monotonic() - self._checked < 2 * max(self.check_seconds, 1.0):
+            return self._version
+        return None
 
     def query(self, sql, params=None):
         if not any(w in sql for w in self.watch):
@@ -196,7 +225,7 @@ class CachingExecutor(SqlExecutor):
         self._before_read()
         key = (sql, json.dumps(params or {}, sort_keys=True, default=str))
         with self._lock:
-            hit = self._data.get(key)
+            hit = None if FRESH.get() else self._data.get(key)
             if hit is not None:
                 self._data.move_to_end(key)
                 self.hits += 1
@@ -209,11 +238,20 @@ class CachingExecutor(SqlExecutor):
                 self._data.popitem(last=False)
         return [dict(r) for r in rows]
 
+    _TARGET = re.compile(r"\s*(?:MERGE\s+INTO|INSERT\s+(?:OVERWRITE|INTO)(?:\s+TABLE)?|UPDATE|DELETE\s+FROM)\s+([\w.`]+)",
+                         re.IGNORECASE)
+
     def execute(self, sql, params=None):
         try:
             return self.inner.execute(sql, params)
         finally:
-            self.clear()
+            m = self._TARGET.match(sql)
+            target = m.group(1).replace("`", "") if m else None
+            if target is None or target == self.table.replace("`", ""):
+                self.clear()               # MDMNodes (or a statement whose target is not plain): everything
+            elif target in self.watch:
+                self.clear(only=target)    # a catch-up of node_index: the MDMNodes reads stay valid
+            # any other table (node_index_state, mdm_log) is not in this cache
 
     def query_fresh(self, sql, params=None):
         return self.inner.query(sql, params)
@@ -392,17 +430,34 @@ UPDATE_COLS = ["uid_num", "name", "types", "parent_uid", "path", "depth", "sort_
 
 
 class SqlRepo(NodeRepo):
-    """`index_table` (optional): the node_index materialized view of the export pipeline
-    (uid → path_key, name), clustered by uid. It turns a lookup by bare UID or a name search
-    into a small indexed read; MDMNodes stays the only source of truth, and anything the index
-    does not know yet (new or just-moved nodes) falls back to the main table."""
+    """`index_table` (optional): node_index next to MDMNodes (uid → path_key, name, types; clustered by uid),
+    see mdm.node_index. It turns a lookup by bare UID or a name search into a small indexed read; MDMNodes
+    stays the only source of truth.
+      - lookups by UID (get_many, chain) check what the index says against MDMNodes and read MDMNodes for
+        anything it does not know yet;
+      - a search or a typed-Link lookup first catches the index up when MDMNodes is newer (NodeIndex.ensure),
+        and reads MDMNodes when the index cannot be used;
+      - every write here tells the index (NodeIndex.changed); `background` (the app) catches it up right away
+        in a background thread."""
 
-    def __init__(self, executor: SqlExecutor, table: str, index_table: str | None = None):
+    def __init__(self, executor: SqlExecutor, table: str, index_table: str | None = None, background: bool = False):
         for t in (table, index_table):
             if t and not _IDENT.match(t):
                 raise ValueError(f"bad table name {t!r}")
         self.x, self.table, self.index = executor, table, index_table
         self._index_ok = bool(index_table)
+        self.idx = None
+        if index_table:
+            from .node_index import NodeIndex
+            self.idx = NodeIndex(executor, table, index_table, background=background)
+
+    def _fresh_index(self) -> bool:
+        """The index may answer a search: it is there and up to date (caught up now if it was behind)."""
+        return self._index_ok and self.idx is not None and self.idx.ensure()
+
+    def _changed(self) -> None:
+        if self.idx is not None:
+            self.idx.changed()
 
     # -- reads ---------------------------------------------------------------
     def _select(self, where: str, params: dict | None = None, order: str = "") -> list[dict]:
@@ -414,7 +469,7 @@ class SqlRepo(NodeRepo):
             return {}
         try:
             rows = self.x.query(f"SELECT uid, path_key FROM {self.index} "
-                                "WHERE array_contains(from_json(:uids, 'ARRAY<STRING>'), uid)",
+                                "WHERE array_contains(from_json(:uids, 'ARRAY<STRING>'), uid) AND NOT is_deleted",
                                 {"uids": json.dumps(list(uids))})
             return {r["uid"]: r["path_key"] for r in rows if r.get("path_key")}
         except Exception:  # noqa: BLE001 - index not built yet: use the main table only
@@ -503,12 +558,13 @@ class SqlRepo(NodeRepo):
             return []
         params["types"] = json.dumps(list(types))
         typed = "arrays_overlap(types, from_json(:types, 'ARRAY<STRING>'))"
-        if self._index_ok:
+        if self._fresh_index():
             try:
-                rows = self.x.query(f"SELECT uid FROM {self.index} WHERE {typed} AND {cond} ORDER BY name, uid_num {page}",
-                                    params)
-                got = self.get_many([r["uid"] for r in rows])
-                return [got[r["uid"]] for r in rows if r["uid"] in got]
+                rows = self.x.query(f"SELECT uid FROM {self.index} WHERE NOT is_deleted AND {typed} AND {cond} "
+                                    f"ORDER BY name, uid_num {page}", params)
+                uids = list(dict.fromkeys(r["uid"] for r in rows))
+                got = self.get_many(uids)
+                return [got[u] for u in uids if u in got]
             except Exception:  # noqa: BLE001 - index not built yet
                 self._index_ok = False
         return self._select(f"NOT is_deleted AND {typed} AND {cond}", params, f"ORDER BY name, uid_num {page}")
@@ -651,10 +707,10 @@ class SqlRepo(NodeRepo):
             return self._select("path_key LIKE :pfx AND uid <> :u AND NOT is_deleted AND (lower(name) LIKE :q OR upper(uid) = :uu)",
                                 {"pfx": path_key(under) + "%", "u": under["uid"], "q": f"%{text.lower()}%",
                                  "uu": text.upper()}, f"ORDER BY depth, name LIMIT {int(limit)}")
-        if self._index_ok:
+        if self._fresh_index():
             try:
                 rows = self.x.query(
-                    f"SELECT uid FROM {self.index} WHERE lower(name) LIKE :q OR uid = :u "
+                    f"SELECT uid FROM {self.index} WHERE NOT is_deleted AND (lower(name) LIKE :q OR uid = :u) "
                     f"ORDER BY depth, name LIMIT {int(limit)}", {"q": f"%{text.lower()}%", "u": text.upper()})
                 found = self.get_many([r["uid"] for r in rows])
                 return sorted(found.values(), key=lambda n: (n["depth"], n["name"]))
@@ -693,8 +749,11 @@ class SqlRepo(NodeRepo):
             for uid, ts in expected.items():
                 if seen.get(uid) != ts:
                     raise ConflictError(f"{uid} was changed by someone else — reload and try again")
-        for i in range(0, len(nodes), 2000):
-            self._merge(nodes[i:i + 2000], user, expected)
+        try:
+            for i in range(0, len(nodes), 2000):
+                self._merge(nodes[i:i + 2000], user, expected)
+        finally:
+            self._changed()
 
     def _merge(self, nodes, user, expected, insert_only=False):
         rows = [node_to_row(n, expected.get(n["uid"])) for n in nodes]
@@ -727,6 +786,7 @@ ON t.uid = s.uid AND array_contains(from_json(:keys, 'ARRAY<STRING>'), t.path_ke
         res = self.x.execute(f"UPDATE {self.table} SET is_deleted = true, modified_at = current_timestamp(), "
                              f"modified_by = :user WHERE {where}",
                              {"pfx": path_key(node) + "%", "u": node["uid"], "user": user})
+        self._changed()
         return int(res.get("num_affected_rows") or 0)
 
     def move_subtree(self, node, new_parent, user):
@@ -744,6 +804,7 @@ WHERE path_key LIKE :pfx"""
                                    "cut": old_len + 1, "oldlen": old_len, "newlen": len(new_path),
                                    "newkey": new_key, "keycut": len(old_key) + 1, "pfx": old_key + "%",
                                    "user": user})
+        self._changed()
         return int(res.get("num_affected_rows") or 0)
 
     def lift_children(self, node, user):
@@ -757,16 +818,21 @@ WHERE path_key LIKE :pfx"""
   modified_at = current_timestamp(), modified_by = :user
 WHERE path_key LIKE :pfx AND uid <> :u""", {"u": node["uid"], "pu": node["parent_uid"], "i": i, "i2": i + 2,
                                             "pk": parent_key, "cut": len(key) + 1, "pfx": key + "%", "user": user})
+        self._changed()
         return int(res.get("num_affected_rows") or 0)
 
     def hard_delete(self, uids):
         if uids:
             self.x.execute(f"DELETE FROM {self.table} WHERE array_contains(from_json(:uids, 'ARRAY<STRING>'), uid)",
                            {"uids": json.dumps(list(uids))})
+            self._changed()
 
     def insert_missing(self, nodes, user):
-        return sum(self._merge(nodes[i:i + 2000], user, {}, insert_only=True) or 0
-                   for i in range(0, len(nodes), 2000))
+        try:
+            return sum(self._merge(nodes[i:i + 2000], user, {}, insert_only=True) or 0
+                       for i in range(0, len(nodes), 2000))
+        finally:
+            self._changed()
 
     def allocate(self, count):
         start = self.allocate_block(count)

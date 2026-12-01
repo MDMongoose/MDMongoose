@@ -4,7 +4,7 @@ import { Icon, Tile } from '../components/icons.jsx'
 import { Busy } from '../components/Dialogs.jsx'
 import { SearchBox, SearchResults, hitRows, hitTree, useNodeSearch } from '../components/Search.jsx'
 
-// Hierarchy card: up one level, search below the selected node, the path above the parent, then the
+// Hierarchy card: Refresh (from the database), search below the selected node, the path above the parent, then the
 // parent, the current level and the children of the selection.
 
 function Row({ item, level, selected, open, parentRow, match, onClick, onHover }) {
@@ -48,16 +48,18 @@ function More({ page, shown, onMore, label }) {
 
 const merge = (a, b) => { const seen = new Set(a.map((x) => x.uid)); return a.concat(b.filter((x) => !seen.has(x.uid))) }
 
-export default function Hierarchy({ tree, sel, onSelect, loading, onHover, onPage, onManage }) {
+export default function Hierarchy({ tree, sel, onSelect, loading, onHover, onPage, onManage, onRefresh }) {
   const [sibs, setSibs] = useState(null)   // {items, page} — current level (with extra pages)
   const [kids, setKids] = useState(null)   // {items, page} — children of the selection
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
 
   const shownFor = useRef(null)
+  const refreshed = useRef(false)   // after Refresh: drop the extra pages loaded before
   useEffect(() => {
     if (!tree) return
-    const same = shownFor.current === tree.current && !tree.pending
+    const same = shownFor.current === tree.current && !tree.pending && !refreshed.current
+    refreshed.current = false
     shownFor.current = tree.pending ? null : tree.current
     if (same && ((sibs && sibs.items.length > tree.siblings.length) || (kids && kids.items.length > tree.children.length))) return
     setSibs({ items: tree.siblings, page: tree.siblings_page })
@@ -89,7 +91,6 @@ export default function Hierarchy({ tree, sel, onSelect, loading, onHover, onPag
     const src = rel === 'child' ? kids : rel === 'sibling' ? sibs : null
     onSelect(it.uid, null, src && { item: it, rel, list: src.items, page: src.page })
   }
-  const upTarget = tree.parent?.uid
   const indent = (lvl) => (lvl - 1) * 20 + 24
 
   const lv = tree.parent ? 2 : 1
@@ -110,11 +111,14 @@ export default function Hierarchy({ tree, sel, onSelect, loading, onHover, onPag
       <div className="hier-head">
         <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
           <h2 className="sec">Hierarchy</h2>
-          {onManage && <button className="lnk" onClick={onManage} style={{ fontSize: 12, fontWeight: 500 }}>Browse</button>}
+          {onManage && <button className="lnk" onClick={onManage} style={{ fontSize: 12, fontWeight: 500 }}
+            onMouseEnter={() => onHover && onHover((tree?.ancestors || [])[0]?.uid || tree?.current)}>Browse</button>}
         </div>
-        {upTarget && (
-          <button className="lnk" onClick={() => onSelect(upTarget)} style={{ fontSize: 12, padding: '4px 6px', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <Icon name="up" size={12} />Up one level
+        {onRefresh && (
+          <button className="lnk" disabled={loading} title="Read the hierarchy again from the database"
+            onClick={() => { refreshed.current = true; setErr(null); onRefresh() }}
+            style={{ fontSize: 12, padding: '4px 6px', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <Icon name="refresh" size={12} />Refresh
           </button>
         )}
       </div>

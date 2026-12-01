@@ -5,5 +5,5 @@ import BrowseDialog from './BrowseDialog.jsx'
 export default {
   name: 'browse',
   actions: [],
-  render: ({ ctx }) => <BrowseDialog meta={ctx.meta} onClose={ctx.close} onChanged={ctx.reload} onGo={(uid) => { ctx.close(); ctx.go(uid) }} />,
+  render: ({ ctx }) => <BrowseDialog meta={ctx.meta} onClose={ctx.close} onChanged={() => ctx.refresh()} onGo={(uid) => { ctx.close(); ctx.go(uid) }} />,
 }

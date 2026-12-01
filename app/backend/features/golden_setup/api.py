@@ -11,6 +11,12 @@ from ...core.deps import me, svc
 router = APIRouter()
 
 
+@router.get("/api/golden-setup/table-columns")
+def api_golden_table_columns(request: Request, uids: str = ""):
+    """The columns of Table nodes (comma-separated UIDs): a source added in Golden record setup."""
+    return svc().table_columns(me(request), [u for u in uids.split(",") if u.strip()])
+
+
 @router.get("/api/golden-setup/{uid}")
 def api_golden_setup(uid: str, request: Request):
     """uid: a Master Data node, a Match Rule or a Survivorship Rule."""

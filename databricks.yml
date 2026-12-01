@@ -30,6 +30,18 @@ variables:
     default: exports
   app_name:
     default: mdm
+  service_principal:
+    description: >-
+      Application ID of the service principal the jobs, the pipelines and the app act as (dev / uat / prod). The
+      infra team creates it and grants its permissions (README → Service principal). Empty (free): the jobs run as
+      the deployer and the app as its own service principal.
+    default: ""
+  sp_secret_scope:
+    description: Secret scope that holds the OAuth secret of `service_principal`; the app signs in with it.
+    default: ""
+  sp_secret_key:
+    description: Key of that OAuth secret in `sp_secret_scope`.
+    default: client-secret
   warehouse_id:
     description: SQL warehouse the app uses for reads/writes of MDMNodes.
     lookup:
@@ -49,15 +61,51 @@ targets:
     mode: development  # resources prefixed "[dev <user>]", schedules paused
     workspace:
       root_path: ~/.bundle/${bundle.name}/${bundle.target}
+    # The named service principal (README → Service principal): jobs and pipelines run as it, it may manage every
+    # resource of the bundle, and the app gets READ on its OAuth secret to sign in as it.
+    run_as:
+      service_principal_name: ${var.service_principal}
+    permissions:
+      - service_principal_name: ${var.service_principal}
+        level: CAN_MANAGE
+    resources:
+      apps:
+        mdm:
+          resources:
+            - name: sp-secret
+              secret:
+                scope: ${var.sp_secret_scope}
+                key: ${var.sp_secret_key}
+                permission: READ
     variables:
       app_name: mdm-dev
+      service_principal: ""     # required: the application ID (or --var="service_principal=…")
+      sp_secret_scope: ""       # required: the secret scope of its OAuth secret
   uat:
     presets:
       name_prefix: "[uat] "
     workspace:
       root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    # The named service principal (README → Service principal): jobs and pipelines run as it, it may manage every
+    # resource of the bundle, and the app gets READ on its OAuth secret to sign in as it.
+    run_as:
+      service_principal_name: ${var.service_principal}
+    permissions:
+      - service_principal_name: ${var.service_principal}
+        level: CAN_MANAGE
+    resources:
+      apps:
+        mdm:
+          resources:
+            - name: sp-secret
+              secret:
+                scope: ${var.sp_secret_scope}
+                key: ${var.sp_secret_key}
+                permission: READ
     variables:
       app_name: mdm-uat
+      service_principal: ""     # required: the application ID (or --var="service_principal=…")
+      sp_secret_scope: ""       # required: the secret scope of its OAuth secret
   free:
     # Databricks Free Edition / any serverless workspace. No development-mode name
     # prefixes, so the schema and table names in the app stay fixed.
@@ -68,3 +116,22 @@ targets:
     mode: production
     workspace:
       root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    # The named service principal (README → Service principal): jobs and pipelines run as it, it may manage every
+    # resource of the bundle, and the app gets READ on its OAuth secret to sign in as it.
+    run_as:
+      service_principal_name: ${var.service_principal}
+    permissions:
+      - service_principal_name: ${var.service_principal}
+        level: CAN_MANAGE
+    resources:
+      apps:
+        mdm:
+          resources:
+            - name: sp-secret
+              secret:
+                scope: ${var.sp_secret_scope}
+                key: ${var.sp_secret_key}
+                permission: READ
+    variables:
+      service_principal: ""     # required: the application ID (or --var="service_principal=…")
+      sp_secret_scope: ""       # required: the secret scope of its OAuth secret

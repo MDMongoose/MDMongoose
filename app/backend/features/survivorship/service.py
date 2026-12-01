@@ -102,19 +102,20 @@ class SurvivorshipService:
                 "Ignore Empty": bool(c.get("ignore_empty", True)), "UserDefined Wins": bool(c.get("ud_wins", True)),
                 "Eligible If": c.get("eligible") or "", "Use Cleaned Value": bool(c.get("cleaned"))})
             writes.append(n)
-        self.repo.upsert(writes, user.name, {uid: body["expected"]} if body.get("expected") else None)
+        self._save_from_dialog(writes, user, {uid: body["expected"]} if body.get("expected") else None)
         return {"saved": len(writes)}
 
     def rule_preview(self, user: User, uid: str, body: dict) -> dict:
         from mdm import golden
         self._need(user, chain_of(self.repo, self._node(uid)), READER)
         return golden.preview(self.repo, self.catalog, uid, body.get("property"), self._overrides(body),
-                              body.get("record"))
+                              body.get("record"), fresh_catalog=False)
 
     def rule_simulate(self, user: User, uid: str, body: dict) -> dict:
         from mdm import golden
         self._need(user, chain_of(self.repo, self._node(uid)), READER)
-        return golden.simulate(self.repo, self.catalog, uid, self._overrides(body), int(body.get("limit") or 100))
+        return golden.simulate(self.repo, self.catalog, uid, self._overrides(body), int(body.get("limit") or 100),
+                               fresh_catalog=False)   # the app's catalog is kept up to date by the app
 
     def _overrides(self, body: dict) -> dict:
         ov = {"rules": [], "rule": {}}

@@ -8,7 +8,7 @@ resources:
     mdm_core:
       catalog_name: ${var.catalog}
       name: ${var.core_schema_name}
-      comment: MDMNodes — the hierarchy and the run log
+      comment: MDMNodes — the hierarchy, the run log and the search index
     mdm_staging:
       catalog_name: ${var.catalog}
       name: ${var.staging_schema_name}
@@ -16,7 +16,7 @@ resources:
     mdm_export:
       catalog_name: ${var.catalog}
       name: ${var.export_schema_name}
-      comment: Materialized views, views, the search index and the export files volume
+      comment: Materialized views, views and the export files volume
 
   volumes:
     exports:

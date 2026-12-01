@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ICON_NAMES, Icon } from '../../components/icons.jsx'
+import { useDialogData } from '../../core/dialogData.js'
 import { Dialog, Field, RunStatus, useBusy, useRun } from '../../components/Dialogs.jsx'
 import { configureLoadApi } from './api.js'
 import { Select } from '../../components/Select.jsx'
@@ -8,36 +9,47 @@ import { HELP } from '../../core/docs.js'
 // Configure Load: the source table of a Table node, its key, name, column mapping, load mode, schedule
 // and delete behaviour, with a preview.
 
+export const loadConfigKey = (uid) => `dlg:load-config:${uid}`
+
+const PLAIN = /^[A-Za-z_][A-Za-z0-9_]*$/
+// Mapping 1:1 — an empty row gets the column of exactly the same name, if the source has one
+export const fill11 = (rows, cols) => rows.map((m) => (m.expression || !cols.includes(m.property) ? m
+  : { ...m, expression: PLAIN.test(m.property) ? m.property : `\`${m.property.replaceAll('`', '``')}\`` }))
+
 export default function LoadDialog({ node, actions, onClose, onSaved }) {
+  // the settings first (preloaded on hover); what the source holds follows in one request
+  const [d, dErr] = useDialogData(loadConfigKey(node.uid), () => configureLoadApi.loadConfig(node.uid))
   const [c, setC] = useState(null)
-  const [cat, setCat] = useState({ catalogs: [], schemas: [], tables: [] })
-  const [cols, setCols] = useState([])
+  const base = useRef(null)   // the settings as loaded: newer ones replace them only while nothing was edited
+  useEffect(() => {
+    if (!d) return
+    setC((x) => (x && x.uid === d.uid && JSON.stringify(x) !== JSON.stringify(base.current) ? x : d))
+    base.current = d
+  }, [d])
+  const srcKey = c ? `dlg:load-source:${node.uid}:${c.catalog}|${c.schema}|${c.table}` : null
+  const [srcGot] = useDialogData(srcKey, () => configureLoadApi.loadSource(node.uid, c.catalog, c.schema, c.table))
+  const lastSrc = useRef(null)
+  if (srcGot) lastSrc.current = srcGot
+  const src = srcGot || lastSrc.current || { catalogs: [], schemas: [], tables: [], columns: [], cdf: undefined }
+  const cat = src
+  const cols = c?.table ? src.columns : []
+  const cdf = c?.table ? (srcGot ? srcGot.cdf : undefined) : undefined
   const [pv, setPv] = useState(null)
-  const [cdf, setCdf] = useState(undefined)
   const [busy, err, run, setErr] = useBusy()
+  useEffect(() => { if (dErr) setErr(dErr) }, [dErr])  // eslint-disable-line react-hooks/exhaustive-deps
   const loadAction = actions.find((a) => a.ui === 'load_children')
   const loader = useRun(node, loadAction || { uid: '' })
-
-  useEffect(() => { configureLoadApi.loadConfig(node.uid).then(setC).catch((e) => setErr(e.message)) }, [node.uid])
-  useEffect(() => {
-    if (!c) return
-    configureLoadApi.sourceCatalog(c.catalog, c.schema).then(setCat).catch(() => {})
-  }, [c?.catalog, c?.schema])
-  useEffect(() => {
-    if (!c?.table) { setCols([]); return }
-    configureLoadApi.loadPreview(node.uid, { ...c, mapping: [] }).then((p) => setCols(p.columns)).catch(() => setCols([]))
-  }, [c?.catalog, c?.schema, c?.table])
-  useEffect(() => {
-    if (!c?.table || !c?.catalog || !c?.schema) { setCdf(undefined); return }
-    setCdf(undefined)
-    configureLoadApi.sourceCdf(`${c.catalog}.${c.schema}.${c.table}`).then((r) => setCdf(r.cdf)).catch(() => setCdf(null))
-  }, [c?.catalog, c?.schema, c?.table])
   if (!c) return <Dialog title="Configure Load" help={HELP.configure_load} onClose={onClose} busy={!err}><div className="dbody">{err ? <div className="error">{err}</div> : <div className="empty">Loading…</div>}</div></Dialog>
 
   const set = (p) => setC({ ...c, ...p })
-  const props = c.record_type?.props || []
   const mapping = c.mapping
   const setMap = (i, p) => set({ mapping: mapping.map((m, j) => (j === i ? { ...m, ...p } : m)) })
+  const keyCols = [...new Set([...c.keys, ...cols])]
+  const toggleKey = (x) => set({ keys: c.keys.includes(x) ? c.keys.filter((k) => k !== x) : [...c.keys, x] })
+  const chooseType = (uid) => {
+    const rt = c.record_types.find((t) => t.uid === uid)
+    set({ record_type: rt || null, mapping: (rt?.props || []).map((p) => ({ property: p, expression: '' })) })
+  }
   const editable = c.can_edit
   const save = (thenLoad) => run(async () => {
     const r = await configureLoadApi.saveLoadConfig(node.uid, { ...c, expected: c.modified_at })
@@ -46,10 +58,12 @@ export default function LoadDialog({ node, actions, onClose, onSaved }) {
   })
   return (
     <Dialog title="Configure Load" help={HELP.configure_load} labelledBy="dpt" onClose={onClose} busy={busy} busyLabel="Working…"
-      sub={<>Table <strong style={{ color: 'var(--ink)' }}>{c.name}</strong> <span className="mono">{c.uid}</span> under {c.path} (types: {c.types.join(' + ')}). Action of NodeType Table · <span className="mono">dataset {c.dataset}</span>. Children are loaded as <strong style={{ color: 'var(--ink)' }}>Record{c.record_type ? ' + ' + c.record_type.name : ''}</strong> nodes (origin: loaded).</>}
+      sub={<>Table <strong style={{ color: 'var(--ink)' }}>{c.name}</strong> <span className="mono">{c.uid}</span> under {c.path} (types: {c.types.join(' + ')}). Action of NodeType Table · <span className="mono">dataset {c.dataset}</span>. {c.record_type
+        ? <>Children are loaded as <strong style={{ color: 'var(--ink)' }}>Record + {c.record_type.name}</strong> nodes (origin: loaded).</>
+        : <>No Record Type is chosen: <strong style={{ color: 'var(--ink)' }}>nothing is loaded</strong>.</>}</>}
       footer={<>
         <button className="btn" disabled={!c.table} onClick={() => run(async () => setPv(await configureLoadApi.loadPreview(node.uid, c)))}>Preview 10 rows</button>
-        <div className="r"><button className="btn" onClick={onClose}>{loader.done ? 'Close' : 'Cancel'}</button>
+        <div className="r"><button className="btn" onClick={onClose}>{loader.mine ? 'Close' : 'Cancel'}</button>
           {loadAction && <button className="btn" disabled={!editable || busy || loader.running || cdf === false} onClick={() => save(true)}><Icon name="bolt" size={13} />Save &amp; load now</button>}
           <button className="btn pri" disabled={!editable || busy || cdf === false} onClick={() => save(false)}>Save &amp; update pipeline</button></div>
       </>}>
@@ -57,6 +71,7 @@ export default function LoadDialog({ node, actions, onClose, onSaved }) {
         <div className="stack" style={{ gap: 10 }}>
           <div className="row" style={{ justifyContent: 'space-between' }}>
             <h2 className="sec">1 · Source</h2>
+            {c.table && !srcGot && <span className="faint" role="status" style={{ fontSize: 12 }}><span className="spin sm" aria-hidden="true" /> checking the source…</span>}
             {c.table && cdf === true && <span className="cdf on" title="delta.enableChangeDataFeed = true">✓ Change data feed on</span>}
             {c.table && cdf === false && <span className="cdf off" title="The load reads the table's change data feed">Change data feed off</span>}
           </div>
@@ -69,41 +84,44 @@ export default function LoadDialog({ node, actions, onClose, onSaved }) {
               <option value="">—</option>{[...new Set([c.schema, ...cat.schemas])].filter(Boolean).map((x) => <option key={x}>{x}</option>)}</Select></Field>
             <Field label="Table" htmlFor="tbl"><Select id="tbl" className="in" value={c.table} onChange={(e) => set({ table: e.target.value })}>
               <option value="">—</option>{[...new Set([c.table, ...cat.tables])].filter(Boolean).map((x) => <option key={x}>{x}</option>)}</Select></Field>
-            <Field label="Key column → source key" htmlFor="key">
-              <Select id="key" className="in mono" value={c.keys[0] || ''} onChange={(e) => set({ keys: [e.target.value, ...c.keys.slice(1)].filter(Boolean) })}>
-                <option value="">—</option>{[...new Set([...c.keys, ...cols])].map((x) => <option key={x}>{x}</option>)}</Select></Field>
+            <Field label="Key columns → source key" hint="click the columns that identify a source row; the numbers give their order in the key" style={{ gridColumn: '1 / -1' }}>
+              <div className="row" style={{ gap: 6 }} role="group" aria-label="Key columns">
+                {keyCols.map((x) => {
+                  const i = c.keys.indexOf(x)
+                  return <button key={x} type="button" className={`chip pick ${i >= 0 ? 'on' : ''}`} aria-pressed={i >= 0} onClick={() => toggleKey(x)}>
+                    {i >= 0 && <span className="num">{i + 1}</span>}<span className="mono">{x}</span></button>
+                })}
+                {!keyCols.length && <span className="faint" style={{ fontSize: 12.5 }}>{c.table ? 'Reading the columns…' : 'Choose a table to see its columns.'}</span>}
+              </div></Field>
             <Field label="NAME expression" style={{ gridColumn: 'span 2' }} htmlFor="nm"><input id="nm" className="in mono" value={c.name_expression} placeholder="KUNNR || ' · ' || NAME1" onChange={(e) => set({ name_expression: e.target.value })} /></Field>
-            <Field label="Child type (Record Type)" htmlFor="ct"><Select id="ct" className="in" value={c.record_type?.uid || ''} onChange={(e) => set({ record_type: { uid: e.target.value, name: c.record_types.find((t) => t.uid === e.target.value)?.name, props: [] } })}>
-              <option value="">Record</option>{c.record_types.map((t) => <option key={t.uid} value={t.uid}>{t.name}</option>)}</Select></Field>
+            <Field label="Child type (Record Type)" htmlFor="ct"><Select id="ct" className="in" value={c.record_type?.uid || ''} onChange={(e) => chooseType(e.target.value)}>
+              <option value="">— none (nothing is loaded) —</option>{c.record_types.map((t) => <option key={t.uid} value={t.uid}>{t.name}</option>)}</Select></Field>
             <Field label="Expectations" hint="one SQL condition per line; failing rows are dropped" style={{ gridColumn: 'span 2' }} htmlFor="exp">
               <textarea id="exp" className="in mono" rows={2} value={c.expectations.join('\n')} onChange={(e) => set({ expectations: e.target.value.split('\n') })} /></Field>
           </div>
         </div>
         <div className="stack" style={{ gap: 10 }}>
-          <h2 className="sec">2 · Column → property mapping</h2>
+          <h2 className="sec">2 · Property ← column mapping</h2>
           <div className="box">
             <table className="pv">
-              <thead><tr><th>Source column</th><th>Property (from child type)</th><th>Transform</th><th style={{ width: 32 }} /></tr></thead>
+              <thead><tr><th style={{ width: '34%' }}>Property{c.record_type ? ` (${c.record_type.name})` : ''}</th><th>SQL expression over the source row</th></tr></thead>
               <tbody>
-                {c.keys.map((k) => <tr key={'k' + k}><td className="mono">{k}</td><td className="mono">source_key → UID match</td><td className="faint">—</td><td /></tr>)}
                 {mapping.map((m, i) => (
-                  <tr key={i}>
-                    <td><Select className="in sm mono" value={m.source} onChange={(e) => setMap(i, { source: e.target.value, property: m.property || e.target.value })}>
-                      <option value="">—</option>{[...new Set([m.source, ...cols])].filter(Boolean).map((x) => <option key={x}>{x}</option>)}</Select></td>
-                    <td><input className="in sm mono" list="recprops" value={m.property} onChange={(e) => setMap(i, { property: e.target.value })} /></td>
-                    <td><Select className="in sm" value={m.transform} onChange={(e) => setMap(i, { transform: e.target.value })}><option>—</option>{c.transforms.filter((t) => t !== '—').map((t) => <option key={t}>{t}</option>)}</Select></td>
-                    <td><button className="ib" onClick={() => set({ mapping: mapping.filter((_, j) => j !== i) })} aria-label="Remove mapping">×</button></td>
+                  <tr key={m.property}>
+                    <td className="mono">{m.property}</td>
+                    <td><input className="in sm mono" list="srccols" aria-label={`Expression for ${m.property}`} value={m.expression}
+                      placeholder="Empty or SQL Expression" onChange={(e) => setMap(i, { expression: e.target.value })} /></td>
                   </tr>
                 ))}
-                {mapping.length === 0 && <tr><td colSpan={4} className="faint">No mapping — every source column becomes a Record property with its own name.</td></tr>}
+                {mapping.length === 0 && <tr><td colSpan={2} className="faint">{!c.record_type
+                  ? 'No Record Type is chosen, so nothing is mapped and nothing is loaded. Choose a Child type (Record Type): its properties become the rows of this mapping.'
+                  : 'The Record Type has no properties, so only the records themselves (key and name) are loaded.'}</td></tr>}
               </tbody>
             </table>
-            <datalist id="recprops">{props.map((p) => <option key={p} value={p} />)}</datalist>
+            <datalist id="srccols">{cols.map((x) => <option key={x} value={x} />)}</datalist>
           </div>
-          <div className="row">
-            <button className="lnk" onClick={() => set({ mapping: [...mapping, { source: '', property: '', transform: '—' }] })}>+ Map column</button>
-            {cols.length > 0 && <button className="lnk" onClick={() => set({ mapping: cols.filter((x) => !c.keys.includes(x)).map((x) => ({ source: x, property: props.includes(x) ? x : x, transform: '—' })) })}>Map all columns 1:1</button>}
-          </div>
+          {cols.length > 0 && mapping.length > 0 && <div className="row">
+            <button className="lnk" title="Fill the empty expressions with the column of the same name as the property" onClick={() => set({ mapping: fill11(mapping, cols) })}>Mapping 1:1</button></div>}
         </div>
         <div className="stack" style={{ gap: 10 }}>
           <h2 className="sec">3 · Load</h2>

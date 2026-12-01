@@ -9,7 +9,7 @@ export const matchingApi = {
   matchBlocking: (uid, body) => call('POST', `/api/match-rules/${uid}/blocking`, body),
   matchActivate: (uid) => call('POST', `/api/match-rules/${uid}/activate-model`),
   matchRuleFor: (uid) => call('GET', `/api/matching/${uid}/rule`),
-  matchReview: (uid) => call('GET', `/api/matching/${uid}/review`),
+  matchReview: (uid, part = 'open') => call('GET', `/api/matching/${uid}/review?part=${part}`),
   matchDetails: (uid, a, b) => call('GET', `/api/matching/${uid}/details?${qs({ a, b })}`),
   matchRecord: (uid) => call('GET', `/api/matching/${uid}/record`),
   matchCandidates: (uid, q) => call('GET', `/api/matching/${uid}/candidates?${qs({ q })}`),

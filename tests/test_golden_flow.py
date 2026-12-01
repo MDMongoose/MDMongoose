@@ -39,7 +39,14 @@ def test_setup_is_the_same_from_every_entry_point(svc):
     o = out[CUSTOMER]
     assert {r["property"] for r in o["survivorship"]["rules"]} >= {"Legal Name", "VAT ID", "Country"}
     assert "Legal Name" in [p["name"] for p in o["type_props"][o["survivorship"]["golden_type"]["uid"]]]
-    assert all(t["columns"] for t in o["tables"])
+    # columns come with the sources only; other Tables get theirs when added (table_columns)
+    srcs = {s["uid"] for s in o["match"]["sources"]}
+    assert all(t["columns"] for t in o["tables"] if t["uid"] in srcs)
+    others = [t["uid"] for t in o["tables"] if t["uid"] not in srcs]
+    assert all(t["columns"] is None for t in o["tables"] if t["uid"] not in srcs)
+    if others:
+        got = svc.table_columns(ADMIN, others)
+        assert {t["uid"] for t in got} == set(others) and all(isinstance(t["columns"], list) for t in got)
 
 
 def test_unassigned_rule_and_assign(svc):
@@ -68,6 +75,14 @@ def test_run_steps_until_and_preview(svc):
         keys({"until": "load", "preview": True})
     one = svc.golden_run_steps(ADMIN, MATCH_RULE, {"until": "match", "tables": [to_uid(2021)]})[1]
     assert [s["label"] for s in one] == ["Load kna1", "Match"] and one[1]["options"]["golden"] is False
+    # unchecked Tables do not load; none checked: no load step at all
+    srcs = [s["uid"] for s in svc.golden_run_steps(ADMIN, CUSTOMER, {"until": "load"})[1]]
+    two = [s["uid"] for s in svc.golden_run_steps(ADMIN, CUSTOMER, {"until": "export", "tables": srcs[:2]})[1]
+           if s["key"] == "load"]
+    assert len(srcs) == 3 and two == srcs[:2]
+    assert keys({"until": "export", "tables": []})[0] == "match"
+    with pytest.raises(RuleError, match="no table is checked"):
+        keys({"only": "load", "tables": []})
     with pytest.raises(Forbidden):  # a reader may not run matching
         svc.golden_run_steps(READER_BOB, CUSTOMER, {"until": "match", "tables": [to_uid(2021)]})
     # one step only

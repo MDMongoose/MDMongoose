@@ -97,7 +97,8 @@ def api_run_action(uid: str, action_uid: str, request: Request, body: dict[str, 
             return out
         rid = f"local-{len(runner().local_runs) + 1}"
         runner().local_runs[rid] = {"run_id": rid, "state": out["state"], "message": out["message"]}
-        return {"run_id": rid, "state": out["state"]}
+        rec = runner().remember(rid, [uid], u.name, "export", action_uid)
+        return {"run_id": rid, "state": out["state"], "started_at": rec["started_at"], "triggered_by": u.name}
     if action["ui"] == "train_matching":  # fail here, not minutes later in the job
         from mdm.matching.spec import load_spec
         node = svc().repo.get(uid) or {}
@@ -107,7 +108,7 @@ def api_run_action(uid: str, action_uid: str, request: Request, body: dict[str, 
                                           "strategy first"}, status_code=400)
     if action["mode"] not in ("job", "pipeline"):
         return JSONResponse({"error": "this action runs in the UI"}, status_code=400)
-    return runner().start(action["handler"], uid, u.name, (body or {}).get("options"))
+    return runner().start(action["handler"], uid, u.name, (body or {}).get("options"), action_uid=action_uid)
 
 
 @router.get("/api/nodes/{uid}/valid-parents")
@@ -137,6 +138,61 @@ def api_log(request: Request, uid: str = "", activity: str = "", limit: int = 50
 def api_resolve_permissions(request: Request, body: dict[str, Any] = Body(...)):
     """[{group, level}] → Permission node uids (creates missing ones; admins only)."""
     return {"uids": svc().resolve_permissions(me(request), body.get("entries") or [])}
+
+
+@router.get("/api/last-run")
+def api_last_run(request: Request, nodes: str, activities: str = "", action: str = "", flows: bool = False):
+    """The last run that affects the nodes a dialog shows (running or finished), so a dialog opened again shows
+    it: the newest of the runs this app started (also while still queued) and the run log (any job, any trigger).
+    `activities`: run log activities; `action`: an Action node uid (its runs and its activity); `flows`: Golden
+    records runs. Only nodes the user can read are looked at."""
+    from mdm import runlog
+    from .config import _utc, activity_of
+    u, s, r = me(request), svc(), runner()
+    uids = s.readable_uids(u, [x for x in nodes.split(",") if x][:10])
+    acts = [a for a in activities.split(",") if a]
+    if action:
+        act = activity_of(((s.repo.get(action) or {}).get("properties") or {}).get("handler"))
+        if act and act not in acts:
+            acts.append(act)
+    if not uids:
+        return {"run": None}
+    cands = []
+    mem = r.latest_started(uids, acts, action or None, flows)
+    if mem:
+        mem = {**mem, "state": None, "finished_at": None, "message": None}
+        cands.append(mem)
+    try:
+        logged = runlog.sink_for(s.repo).latest([(n, a) for n in uids for a in acts]) if acts else {}
+    except Exception:  # noqa: BLE001 - no run log yet
+        logged = {}
+    for row in logged.values():
+        cands.append({"run_id": str(row.get("job_run_id") or row["run_id"]), "started_at": _utc(row.get("started_at")),
+                      "finished_at": _utc(row.get("finished_at")), "state": row.get("status"),
+                      "triggered_by": row.get("triggered_by"), "activity": row.get("activity"),
+                      "message": row.get("message"), "flow": False, "preview": row.get("mode") == "preview"})
+    if mem and mem.get("flow"):   # the jobs of that flow (in the log too) are shown as the flow
+        steps = (r.local_runs.get(mem["run_id"]) or {}).get("steps") or []
+        inner = {str(x.get("run_id")) for x in steps if x.get("run_id")}
+        cands = [x for x in cands if x is mem or x.get("run_id") not in inner]
+    if not cands:
+        return {"run": None}
+    run = max(cands, key=lambda c: c.get("started_at") or "")
+    if run["state"] in (None, "RUNNING") or (run["run_id"].isdigit() and not run.get("url")):
+        try:   # the live state (and the run page) from the job, or the app's own flow / local run
+            st = r.status(run["run_id"], with_log=False)
+        except Exception:  # noqa: BLE001 - the job API is not reachable: keep what the log says
+            st = {}
+        if st.get("state") and st["state"] != "UNKNOWN":
+            for k, v in st.items():
+                if v is None or k == "log" or (k == "started_at" and run.get("started_at")):
+                    continue
+                run[k] = v
+        elif run["state"] is None:
+            run["state"] = "UNKNOWN"
+    run.pop("nodes", None)
+    run.pop("action_uid", None)
+    return {"run": run}
 
 
 @router.get("/api/runs/{run_id}")

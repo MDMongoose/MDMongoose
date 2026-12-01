@@ -47,8 +47,8 @@ def api_matching_rule(uid: str, request: Request):
 
 
 @router.get("/api/matching/{uid}/review")
-def api_match_review(uid: str, request: Request):
-    return svc().match_review(me(request), uid)
+def api_match_review(uid: str, request: Request, part: str = "open"):
+    return svc().match_review(me(request), uid, part)
 
 
 @router.get("/api/matching/{uid}/details")

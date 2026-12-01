@@ -29,7 +29,6 @@ class GoldenRunService:
 
     def golden_run_view(self, user: User, uid: str) -> dict:
         from mdm import runlog
-        from mdm.matching import run as mr
         from mdm.matching.spec import METHOD_LABELS, load_spec
         node = self._node(uid)
         self._need(user, chain_of(self.repo, node), READER)
@@ -43,15 +42,18 @@ class GoldenRunService:
         mp = master["properties"] or {}
         name_of = self._cat().namer()
         sink = runlog.sink_for(self.repo)
+        srcs = self._run_sources(mp)
+        got = self.repo.get_many(srcs)
+        tables = [got[u] for u in srcs if got.get(u)]
+        rule_uid, surv_uid = mp.get("Match Rule") or "", mp.get("Survivorship Rule") or ""
+        try:   # the last load of every table, the last match and golden refresh: one statement
+            latest = sink.latest([(t["uid"], "load") for t in tables] + [(rule_uid, "match"), (master["uid"], "golden")])
+        except Exception:  # noqa: BLE001 - no log table yet
+            latest = {}
 
         def last(node_uid, activity):
-            try:
-                rows = sink.read(node_uid=node_uid, activity=activity, limit=1)
-            except Exception:  # noqa: BLE001 - no log table yet
-                return None
-            return rows[0] if rows else None
+            return latest.get((node_uid, activity))
 
-        tables = [t for t in (self.repo.get(u) for u in self._run_sources(mp)) if t]
         counts = self.repo.child_counts([t["uid"] for t in tables])
         labels = {t["uid"]: t["label"] for t in self._table_columns(tables)}
         from mdm import processing
@@ -64,16 +66,14 @@ class GoldenRunService:
             "schedule": (t["properties"] or {}).get("Schedule") or "", "last_load": last(t["uid"], "load"),
             "can_load": self._can(user, t, K.A_LOAD_CHILDREN) and bool((t["properties"] or {}).get("Table Name"))}
             for t in tables]
-        rule = self.repo.get(mp.get("Match Rule") or "")
-        if rule:
+        rule = self.repo.get(rule_uid)
+        if rule:   # the pairs waiting for stewards come later (golden_run_pairs): the dialog opens without them
             spec = load_spec(self.repo, rule["uid"])
-            q = mr.review_queue(self.repo, rule["uid"], limit=10)
             out["match"] = {"uid": rule["uid"], "name": rule["name"], "method": METHOD_LABELS[spec.method],
                             "needs_full": (rule["properties"] or {}).get("_config_hash") not in (None, spec.fingerprint()),
                             "last_run": (rule["properties"] or {}).get("Last Run"), "last": last(rule["uid"], "match"),
-                            "link": spec.link_threshold, "review": spec.review_threshold,
-                            "open": q["open"], "open_count": q["open_count"], "decided_count": q["decided_count"]}
-        surv = self.repo.get(mp.get("Survivorship Rule") or "")
+                            "link": spec.link_threshold, "review": spec.review_threshold}
+        surv = self.repo.get(surv_uid)
         if surv:
             out["survivorship"] = {"uid": surv["uid"], "name": surv["name"], "last": last(master["uid"], "golden"),
                                    "rules": sum(1 for c in self.repo.children(surv["uid"]) if K.NT_PROPERTY_RULE in c["types"])}
@@ -85,6 +85,18 @@ class GoldenRunService:
                       "survivorship": bool(surv) and self._can(user, master, K.A_REFRESH_GOLDEN),
                       "review": self._can(user, master, K.A_REVIEW_MATCHES)}
         return out
+
+    def golden_run_pairs(self, user: User, uid: str) -> dict:
+        """The Review step's numbers, loaded after the dialog opened: the first open pairs and the totals."""
+        from mdm.matching import run as mr
+        node = self._node(uid)
+        self._need(user, chain_of(self.repo, node), READER)
+        master = self._master_of(node, setup_kind(node))
+        rule = self.repo.get(((master or {}).get("properties") or {}).get("Match Rule") or "")
+        if not rule:
+            return {"open": [], "open_count": 0, "decided_count": 0}
+        q = mr.review_queue(self.repo, rule["uid"], limit=10, parts=("open",))
+        return {"open": q["open"], "open_count": q["open_count"], "decided_count": q["decided_count"]}
 
     def golden_run_steps(self, user: User, uid: str, body: dict) -> tuple[dict, list[dict]]:
         """The steps of a run: body.only (one step) or every step up to body.until (load | match | survivorship |
@@ -112,10 +124,12 @@ class GoldenRunService:
             want = ["match"]
         steps = []
         if "load" in want:
-            pick = set(body.get("tables") or [])
+            # body.tables: the Tables checked in the dialog — only those load (none checked: no load step);
+            # without the key (an API caller): every source Table
+            pick = None if body.get("tables") is None else set(body["tables"])
             for u in self._run_sources(mp):
                 t = self.repo.get(u)
-                if t and (not pick or u in pick):
+                if t and (pick is None or u in pick):
                     self._need_action(user, chain_of(self.repo, t), K.A_LOAD_CHILDREN)
                     steps.append({"key": "load", "label": f"Load {t['name']}", "kind": "run",
                                   "handler": "pipeline:mdm_load", "uid": u, "options": {}})
@@ -142,5 +156,5 @@ class GoldenRunService:
                 steps.append({"key": "export", "label": f"Export {e['name']}", "kind": "export", "uid": e["uid"],
                               "export_kind": exports.spec_of(e, name_of)["kind"]})
         if not steps:
-            raise RuleError("nothing to run")
+            raise RuleError("no table is checked — nothing to load" if want == ["load"] else "nothing to run")
         return master, steps

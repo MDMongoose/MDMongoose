@@ -1,9 +1,10 @@
 """Where MDM's objects live in Unity Catalog. Set per bundle target (databricks.yml variables):
 
     <catalog>.<core>.mdmnodes, .mdm_log          the hierarchy and the run log
+    <catalog>.<core>.node_index(_state)          the app's search index (mdm.node_index)
     /Volumes/<catalog>/<export>/<volume>/...     export files (CSV / Excel)
     <catalog>.<staging>.rec_*, demo sources       load snapshots of the source tables
-    <catalog>.<export>.<Object Name>, node_index materialized views, views, the search index
+    <catalog>.<export>.<Object Name>, nodes…     materialized views and views
 
 The app reads them from environment variables, jobs from their arguments, pipelines from their configuration.
 """
@@ -33,6 +34,10 @@ def configure(catalog: str | None = None, core: str | None = None, staging_schem
 
 def nodes_table(catalog: str | None = None) -> str:
     return f"{catalog or CATALOG}.{CORE}.mdmnodes"
+
+
+def index_table(catalog: str | None = None) -> str:
+    return f"{catalog or CATALOG}.{CORE}.node_index"
 
 
 def volume_path(catalog: str | None = None) -> str:

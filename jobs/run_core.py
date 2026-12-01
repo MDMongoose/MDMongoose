@@ -22,7 +22,7 @@ import importlib
 import json
 import time
 
-from _common import log_sink, repo_for, setup
+from _common import catch_up_index, log_sink, repo_for, setup
 
 args, spark = setup("action", "uid", "user", "format", "depth", "balanced", "options", "mode", "preview", "golden",
                     "exports", "export_pipeline_id", "job_id",
@@ -137,6 +137,7 @@ else:
     else:
         raise SystemExit(f"unknown action handler {args.action}")
 
+catch_up_index(spark, args.catalog)   # the app's search sees the new and changed nodes at once
 wanted = parse_uids(args.exports)
 if changed and wanted != []:   # the exports in the same task: no second compute start-up
     res, bad = refresh_files(repo, args.catalog, wanted, args.user, args.job_run_id, sink)

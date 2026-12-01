@@ -136,7 +136,7 @@ def test_narrowing_permission(svc):
     svc.edit(ADMIN, CUSTOMER, {"Steward": [perm["uid"]]})
     v = svc.node_view(ALICE, CUSTOMER)
     assert v["level"] == "Reader"
-    assert all(not a["enabled"] for a in v["actions"] if a["ui"] != "export")
+    assert all(not a["enabled"] for a in v["actions"] if a["ui"] not in ("export", "refresh"))
     assert next(a for a in v["actions"] if a["ui"] == "export")["enabled"]  # Export needs only Reader
     with pytest.raises(Forbidden):
         svc.edit(ALICE, CUSTOMER, {"Name": "x"})

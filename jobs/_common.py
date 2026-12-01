@@ -33,6 +33,14 @@ def repo_for(spark, catalog: str):
     return SqlRepo(SparkExecutor(spark), names.nodes_table(catalog))
 
 
+def catch_up_index(spark, catalog: str):
+    """The last step of every job that writes MDMNodes: bring node_index (the app's search index) up to date."""
+    from mdm import names
+    from mdm.node_index import catch_up_quietly
+    from mdm.sqlrepo import SparkExecutor
+    return catch_up_quietly(SparkExecutor(spark), names.nodes_table(catalog))
+
+
 def log_sink(repo):
     """mdm_log next to MDMNodes (created when missing)."""
     from mdm import runlog

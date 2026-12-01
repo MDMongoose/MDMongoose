@@ -54,8 +54,13 @@ class GoldenSetupService:
         mp = (master or {}).get("properties") or {}
         match_uid = mp.get("Match Rule") if master else (uid if kind == "match" else None)
         surv_uid = mp.get("Survivorship Rule") if master else (uid if kind == "survivorship" else None)
-        match = self.match_rule_editor(user, match_uid) if match_uid and self.repo.get(match_uid) else None
-        surv = self.rule_editor(user, surv_uid) if surv_uid and self.repo.get(surv_uid) else None
+        from ...core.service import in_parallel
+        got = self.repo.get_many([u for u in (match_uid, surv_uid) if u])
+        parts = in_parallel(   # the two rule editors and the Table list read independently
+            match=(lambda: self.match_rule_editor(user, match_uid)) if match_uid in got else None,
+            surv=(lambda: self.rule_editor(user, surv_uid)) if surv_uid in got else None,
+            tables=lambda: self.repo.by_types([K.NT_TABLE]))
+        match, surv = parts.get("match"), parts.get("surv")
         can_assign = False
         if master is None:
             masters = self.repo.by_types([K.NT_MASTER_DATA])
@@ -75,7 +80,20 @@ class GoldenSetupService:
                 "master": {"uid": master["uid"], "name": master["name"]} if master else None,
                 "masters": self._masters(), "can_assign": can_assign,
                 "match": match, "survivorship": surv,
-                "tables": self._table_columns(self.repo.by_types([K.NT_TABLE]))}
+                # every Table for the source picker; the columns only of the sources (others: table_columns)
+                "tables": self._table_list(parts["tables"], {s["uid"] for x in (match, surv)
+                                                             for s in (x or {}).get("sources") or []})}
+
+    def _table_list(self, tables: list[dict], with_columns: set[str]) -> list[dict]:
+        full = self._table_columns(tables)   # labels need the parents (one read); columns come from the catalog
+        return [t if t["uid"] in with_columns else dict(t, columns=None) for t in full]
+
+    def table_columns(self, user: User, uids: list[str]) -> list[dict]:
+        """The columns of Table nodes (a source added in Golden record setup)."""
+        tables = [t for t in self.repo.get_many([u.upper() for u in uids]).values() if K.NT_TABLE in t["types"]]
+        for t in tables:
+            self._need(user, chain_of(self.repo, t), READER)
+        return self._table_columns(tables)
 
     def golden_assign(self, user: User, uid: str, master_uid: str) -> dict:
         """Assign the rule `uid` to a Master Data node (its Match Rule or Survivorship Rule)."""

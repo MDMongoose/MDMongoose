@@ -25,6 +25,12 @@ def api_load_preview(uid: str, request: Request, body: dict[str, Any] = Body(...
     return svc().load_preview(me(request), uid, body)
 
 
+@router.get("/api/tables/{uid}/load-source")
+def api_load_source(uid: str, request: Request, catalog: str = "", schema: str = "", table: str = ""):
+    """Pickers, columns and change data feed of the chosen source, in one request (Configure Load)."""
+    return svc().load_source(me(request), uid, catalog, schema, table)
+
+
 @router.get("/api/source-catalog")
 def api_source_catalog(request: Request, catalog: str = "", schema: str = ""):
     return svc().source_catalog(me(request), catalog, schema)

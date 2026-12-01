@@ -17,12 +17,10 @@ from __future__ import annotations
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
-from .load import DELETE_HARD, DELETE_KEEP, LOAD_INCREMENTAL, dataset_key, table_config
+from .load import DELETE_HARD, DELETE_KEEP, LOAD_INCREMENTAL, dataset_key, not_loaded, table_config
 from .matching.spec import MATCH_PROPS
 from .model import K, path_key
 
-SQL_TRANSFORM = {"": "{c}", "—": "{c}", "none": "{c}", "trim()": "trim({c})", "upper()": "upper({c})",
-                 "lower()": "lower({c})", "upper(trim())": "upper(trim({c}))", "title()": "initcap({c})"}
 META = {"_change_type", "_commit_version", "_commit_timestamp", "_changed_at"}
 
 
@@ -43,14 +41,10 @@ def prepare_changes(df: DataFrame, cfg: dict, incremental: bool) -> DataFrame:
     else:
         df = df.withColumn("_op", F.lit("upsert"))
     key = F.concat_ws("|", *[F.coalesce(F.col(_q(k)).cast("string"), F.lit("")) for k in cfg["keys"]])
-    if cfg["mapping"]:
-        pairs = []
-        for src, prop, tr in cfg["mapping"]:
-            if src not in data_cols:
-                continue
-            pairs += [F.lit(prop), F.expr(SQL_TRANSFORM.get((tr or "").lower(), "{c}").format(c=_q(src))).cast("string")]
-    else:
-        pairs = [x for c in sorted(data_cols) for x in (F.lit(c), F.col(_q(c)).cast("string"))]
+    pairs = []   # only the mapped properties; nothing mapped, nothing loaded
+    for expr, prop in cfg["mapping"]:   # a column name, or a SQL expression of the row's columns
+        value = F.col(_q(expr)) if expr in data_cols else F.expr(expr)
+        pairs += [F.lit(prop), value.cast("string")]
     props = F.map_from_arrays(F.array(*pairs[0::2]), F.array(*pairs[1::2])) if pairs else \
         F.create_map().cast("map<string,string>")
     name = F.coalesce(F.expr(cfg["name_expression"]).cast("string") if cfg["name_expression"] else F.lit(None).cast("string"),
@@ -168,6 +162,8 @@ def _retry_conflicts(fn, attempts: int = 6):
 def run(spark: SparkSession, repo, nodes_table: str, table_node: dict, rec_table: str, user: str,
         force_full: bool = False) -> dict:
     cfg = table_config(table_node)
+    if not_loaded(cfg):
+        return {"table": table_node["name"], "skipped": not_loaded(cfg)}
     props = table_node["properties"] or {}
     last = props.get("_cdf_version")
     version = latest_version(spark, rec_table)

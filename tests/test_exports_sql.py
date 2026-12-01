@@ -116,9 +116,13 @@ def test_sql_matches_export_dialog(spark, svc, root, depth, balanced, flag):
 
 def test_export_node_validation(svc):
     from mdm.hierarchy import RuleError
-    with pytest.raises(RuleError):  # the demo Export node already uses customer_golden_records
-        svc.add_child(ADMIN, K.MODEL_EXPORTS, "Customer golden records", ["Export"],
-                      {"Export Type": "Materialized view", "Root Node": to_uid(2050), "Child Depth": 1})
+    # the demo Export node already uses customer_golden_records: a name taken from the node gets its UID
+    dup = svc.add_child(ADMIN, K.MODEL_EXPORTS, "Customer golden records", ["Export"],
+                        {"Export Type": "Materialized view", "Root Node": to_uid(2050), "Child Depth": 1})["uid"]
+    assert svc.repo.get(dup)["properties"]["Object Name"].startswith("customer_golden_records_mdm_")
+    with pytest.raises(RuleError):  # a name set by hand that is taken
+        svc.add_child(ADMIN, K.MODEL_EXPORTS, "Taken", ["Export"], {"Export Type": "View", "Root Node": to_uid(2050),
+                                                                    "Object Name": "customer_golden_records"})
     r = svc.add_child(ADMIN, K.MODEL_EXPORTS, "Customer golden (v2)", ["Export"],
                       {"Export Type": "Materialized view", "Root Node": to_uid(2050), "Child Depth": 1})
     n = svc.repo.get(r["uid"])
@@ -128,8 +132,8 @@ def test_export_node_validation(svc):
     with pytest.raises(RuleError):  # a CSV may reuse a table name, a view may not
         svc.add_child(ADMIN, K.MODEL_EXPORTS, "Again", ["Export"], {"Export Type": "View", "Root Node": to_uid(2050),
                                                                     "Object Name": "customer_golden_v2"})
-    with pytest.raises(RuleError):  # no Export Type
-        svc.add_child(ADMIN, K.MODEL_EXPORTS, "No type", ["Export"], {"Root Node": to_uid(2050)})
+    plain = svc.add_child(ADMIN, K.MODEL_EXPORTS, "No type", ["Export"], {"Root Node": to_uid(2050)})["uid"]
+    assert svc.repo.get(plain)["properties"]["Location"].endswith("/no_type.csv")   # no Export Type: CSV
     with pytest.raises(RuleError):  # system object
         svc.add_child(ADMIN, K.MODEL_EXPORTS, "Index", ["Export"], {"Export Type": "View", "Root Node": to_uid(2050),
                                                                     "Object Name": "node_index"})

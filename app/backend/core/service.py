@@ -15,7 +15,7 @@ from mdm.hierarchy import RuleError, allowed_child_types, allowed_source, chain_
 from mdm.model import NO_USER_DEFINED, READ_ONLY_PROPERTIES, K, clone, get_prop, new_node, parse_ptype, path_key, set_prop
 from mdm.permissions import (
     ADMIN,
-    GOVERNOR,
+    STEWARD,
     GRANTABLE,
     LEVEL_BY_UID,
     LEVEL_NAMES,
@@ -66,6 +66,13 @@ class _Pool(ThreadPoolExecutor):
 _POOL = _Pool(max_workers=16, thread_name_prefix="mdm-read")
 _LISTS = _Pool(max_workers=8, thread_name_prefix="mdm-list")
 _OPEN = _Pool(max_workers=8, thread_name_prefix="mdm-open")   # the property page part of open()
+_DIALOG = _Pool(max_workers=8, thread_name_prefix="mdm-dialog")   # the independent parts of a dialog's data
+
+
+def in_parallel(**jobs):
+    """Run independent parts of one answer at the same time: in_parallel(a=lambda: ..., b=lambda: ...) -> dict."""
+    futures = {k: _DIALOG.submit(f) for k, f in jobs.items() if f is not None}
+    return {k: f.result() for k, f in futures.items()}
 MAX_BATCH_VIEWS = 80
 _UID_RE = re.compile(r"^MDM-[0-9A-Z]+$")
 PAGE = 40  # rows per page in the hierarchy and the Edit Children grid
@@ -179,12 +186,12 @@ class ServiceCore:
         return got
 
     def _check_governance(self, user: User, chain: list[dict], names, defs: dict[str, dict]) -> None:
-        """Properties of the Governance group (Owner, Steward) can only be changed by a Governor."""
+        """Properties of the Governance group (Owner, Steward) can only be changed by a Steward."""
         gov = sorted(n for n in names if (defs.get(n) or {}).get("group") == "Governance")
         if gov:
             got = self._level(user, chain)
-            if got < GOVERNOR:
-                raise Forbidden(f"changing {', '.join(gov)} needs Governor on '{chain[-1]['name']}' "
+            if got < STEWARD:
+                raise Forbidden(f"changing {', '.join(gov)} needs Steward on '{chain[-1]['name']}' "
                                 f"(you have {LEVEL_NAMES[got]})")
 
     @staticmethod
@@ -201,7 +208,7 @@ class ServiceCore:
         lv = self._action_level
         return {"edit": level >= lv(K.A_EDIT), "lock": level >= lv(K.A_LOCK), "add": level >= lv(K.A_ADD_CHILD),
                 "delete": level >= lv(K.A_DELETE), "move": level >= lv(K.A_CHANGE_PARENT),
-                "edit_children": level >= lv(K.A_EDIT_CHILDREN), "govern": level >= GOVERNOR, "admin": level >= ADMIN}
+                "edit_children": level >= lv(K.A_EDIT_CHILDREN), "govern": level >= STEWARD, "admin": level >= ADMIN}
 
     def _not_locked(self, node: dict) -> None:
         if node.get("locked"):
@@ -501,7 +508,7 @@ class ServiceCore:
             need = self._action_level(a)
             if level < need:
                 why = f"needs {LEVEL_NAMES[need]} — you have {LEVEL_NAMES[level]}"
-            elif node["locked"] and ui not in ("lock", "export", "run_export", "run_matching", "review_matches",
+            elif node["locked"] and ui not in ("lock", "refresh", "export", "run_export", "run_matching", "review_matches",
                                                "record_matching", "golden_matching"):
                 why = "node is locked"
             elif ui == "lock" and is_reserved(node["uid_num"]) and not user.is_admin:
@@ -617,7 +624,7 @@ class ServiceCore:
             if name == "Max Child Depth" and value is not None and value < 0:
                 raise RuleError("Max Child Depth must be 0 or more")
             set_prop(n, name, value)
-            if mark_user_defined and node["origin"] != "manual" and name not in NO_USER_DEFINED:
+            if mark_user_defined and name not in NO_USER_DEFINED:
                 n.setdefault("user_defined", {})[name] = True
         for name, flag in (user_defined or {}).items():
             if name in NO_USER_DEFINED:
@@ -628,6 +635,31 @@ class ServiceCore:
             else:
                 ud.pop(name, None)
         return n
+
+    def _mark_user_defined(self, nodes: list[dict], before: dict[str, dict] | None = None) -> list[dict]:
+        """A dialog wrote these nodes: every property it changed (or set on a new node) is the user's now —
+        UserDefined, so a load or a golden-record run does not overwrite it. `before`: the nodes as stored
+        (read here when not given). System properties (NO_USER_DEFINED) and internal values (_…) stay unmarked."""
+        if before is None:
+            before = self.repo.get_many([n["uid"] for n in nodes if not n.get("is_deleted")])
+        cat = self._cat()
+        for n in nodes:
+            if n.get("is_deleted"):
+                continue
+            old = before.get(n["uid"])
+            ud = dict(n.get("user_defined") or {})
+            for name in cat.def_map(n):
+                if name in NO_USER_DEFINED or name.startswith("_"):
+                    continue
+                now = get_prop(n, name)
+                if (get_prop(old, name) != now) if old else now not in (None, "", [], {}):
+                    ud[name] = True
+            n["user_defined"] = ud
+        return nodes
+
+    def _save_from_dialog(self, nodes: list[dict], user: User, expected: dict | None = None) -> None:
+        """Write what a dialog changed, marking the changed properties UserDefined."""
+        self.repo.upsert(self._mark_user_defined(nodes), user.name, expected)
 
     def edit(self, user: User, uid: str, changes: dict[str, Any], expected: str | None = None,
              user_defined: dict[str, bool] | None = None) -> dict:
@@ -687,6 +719,11 @@ class ServiceCore:
         check_child_types(tchain, node["types"], cat.namer())
         check_depth(tchain, 1 + self.repo.subtree_stats(node)["height"])
         return {"moved": self.repo.move_subtree(node, target, user.name)}
+
+    def readable_uids(self, user: User, uids: list[str]) -> list[str]:
+        """The uids of existing nodes the user may read."""
+        got = self.repo.get_many(uids)
+        return [u for u in uids if u in got and self._level(user, chain_of(self.repo, got[u])) >= READER]
 
     def check_action(self, user: User, uid: str, action_uid: str) -> tuple[dict, dict]:
         """Validate that user may run a job/pipeline action on uid. Returns (node, action)."""
@@ -935,7 +972,7 @@ class ServiceCore:
             n["properties"]["actions"] = [a for a in actions if a]
         if default_icon:
             n["properties"]["default_icon"] = default_icon
-        self.repo.upsert([n], user.name, {uid: expected} if expected else None)
+        self._save_from_dialog([n], user, {uid: expected} if expected else None)
         self.catalog.invalidate()
         return self.node_view(user, uid)
 
@@ -949,11 +986,11 @@ class ServiceCore:
         num = self.repo.allocate(1)[0]
         lvl = level_of(required_level) if required_level else MODIFIER
         if lvl not in GRANTABLE:
-            raise RuleError("Required Level must be Reader, Modifier, Supervisor, Manager or Governor")
+            raise RuleError("Required Level must be Reader, Modifier, Supervisor, Manager or Steward")
         n = new_node(num, name.strip(), [K.NT_FOLDER, K.NT_ACTION], folder, icon="bolt", max_child_depth=0,
                      properties={"handler": handler, "params": "UID", "action_group": group, "ui": "custom",
                                  "mode": mode, "Required Level": LEVEL_UIDS[lvl]})
-        self.repo.upsert([n], user.name)
+        self._save_from_dialog([n], user)
         self.catalog.invalidate()
         return {"uid": n["uid"]}
 

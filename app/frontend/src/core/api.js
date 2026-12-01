@@ -1,4 +1,5 @@
 // Backend calls of the main screen, and the fetch helper the features' api.js files use.
+import { noteDropped, noteForeground, requestOptions } from './background.js'
 
 export const PAGE = 40
 let asGroup = null
@@ -16,16 +17,27 @@ function learnKeys(v, depth = 0) {
 }
 export const keyOf = (uid) => keys.get(uid)
 
-export async function call(method, url, body) {
+export async function call(method, url, body, extra = {}) {
+  const opts = { ...(requestOptions() || {}), ...extra }   // read before the first await: set by inBackground() around this call
   const sep = url.includes('?') ? '&' : '?'
   const viewAs = asGroup && ((method === 'GET' && (url.startsWith('/api/tree') || url.startsWith('/api/open') || url.startsWith('/api/prefetch') || /^\/api\/nodes\/[^/?]+(\?|$)/.test(url) || /^\/api\/nodes\/[^/?]+\/children\?/.test(url)))
     || (method === 'POST' && /\/children-table\/query$/.test(url)))   // the grid shows what the group may do
   const full = viewAs ? `${url}${sep}as_group=${encodeURIComponent(asGroup)}` : url
+  const headers = body !== undefined ? { 'Content-Type': 'application/json' } : {}
+  if (opts.background) headers['X-MDM-Background'] = '1'
+  if (opts.fresh) headers['X-MDM-Fresh'] = '1'   // Refresh: the server reads the database, not its cache
+  const t0 = performance.now()
   const res = await fetch(full, {
-    method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+    method, headers, signal: opts.signal, cache: opts.fresh ? 'no-store' : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   })
+  if (opts.background && res.headers.get('X-MDM-Dropped')) {   // the server had no free background slot
+    noteDropped()
+    const err = new Error('background request dropped')
+    err.dropped = true
+    throw err
+  }
+  if (!opts.background && method === 'GET') noteForeground(performance.now() - t0)
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`
     try { const j = await res.json(); msg = j.error || (typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail)) || msg } catch { /* not json */ }
@@ -44,10 +56,10 @@ export const qs = (o) => Object.entries(o).filter(([, v]) => v !== undefined && 
 export const api = {
   me: () => call('GET', '/api/me'),
   meta: () => call('GET', '/api/meta'),
-  tree: (uid) => call('GET', `/api/tree/${uid}${keys.has(uid) ? `?k=${encodeURIComponent(keys.get(uid))}` : ''}`),
+  tree: (uid, fresh = false) => call('GET', `/api/tree/${uid}${keys.has(uid) ? `?k=${encodeURIComponent(keys.get(uid))}` : ''}`, undefined, { fresh }),
   open: (uid) => call('GET', `/api/open/${uid}${keys.has(uid) ? `?k=${encodeURIComponent(keys.get(uid))}` : ''}`),
   prefetch: (levels = 5) => call('GET', `/api/prefetch?levels=${levels}&per=${PAGE}`),
-  node: (uid) => call('GET', `/api/nodes/${uid}`),
+  node: (uid, fresh = false) => call('GET', `/api/nodes/${uid}`, undefined, { fresh }),
   nodeViews: (uids) => call('POST', `/api/node-views${asGroup ? `?as_group=${encodeURIComponent(asGroup)}` : ''}`, { uids }),
   search: (q, kind = '', under = '', limit) => call('GET', `/api/search?${qs({ q, kind, under, limit })}`),
   options: (ptype, q = '', offset, limit) => call('GET', `/api/options?${qs({ ptype, q, offset, limit })}`),
@@ -59,5 +71,8 @@ export const api = {
   resolvePermissions: (entries) => call('POST', '/api/permissions/resolve', { entries }),
   runAction: (uid, actionUid, options) => call('POST', `/api/nodes/${uid}/actions/${actionUid}/run`, { options }),
   run: (runId) => call('GET', `/api/runs/${runId}`),
+  // the last run (running or finished) that affects these nodes: a dialog opened again shows it
+  lastRun: ({ nodes, activities = [], action, flows }) =>
+    call('GET', `/api/last-run?${qs({ nodes: nodes.filter(Boolean).join(','), activities: activities.join(','), action, flows: flows ? 'true' : undefined })}`),
   saveNodeType: (uid, body) => call('PUT', `/api/nodetypes/${uid}`, body),
 }

@@ -81,8 +81,10 @@ def test_load_mapping_name_expression_and_delete_modes(svc):
     t = svc.repo.get(KNA1)
     cfg = svc.load_config(ALICE, KNA1)
     assert cfg["name_expression"].startswith("KUNNR") and cfg["delete_mode"] == "soft"
-    body = dict(cfg, mapping=[{"source": "NAME1", "property": "NAME1", "transform": "upper()"},
-                              {"source": "LAND1", "property": "LAND1", "transform": "—"}], delete_mode="hard")
+    assert [m["property"] for m in cfg["mapping"]][:3] == ["KUNNR", "NAME1", "LAND1"]   # the Record Type's properties
+    rows = {m["property"]: dict(m, expression="") for m in cfg["mapping"]}   # only NAME1 and LAND1 mapped
+    rows["NAME1"]["expression"], rows["LAND1"]["expression"] = "upper(NAME1)", "LAND1"
+    body = dict(cfg, mapping=list(rows.values()), delete_mode="hard")
     pv = svc.load_preview(ALICE, KNA1, body)
     assert pv["records"][0]["properties"]["NAME1"] == "ACME GMBH"
     assert pv["records"][0]["name"] == "0000100234 · ACME GmbH"

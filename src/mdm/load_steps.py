@@ -72,8 +72,8 @@ def wait_for_same_tables(job_id: str, run_id: str, mine: list[str], poll: int = 
     if not (job_id and run_id and mine):
         return
     if client is None:
-        from databricks.sdk import WorkspaceClient
-        client = WorkspaceClient()
+        from mdm import workspace
+        client = workspace.client()
     me = int(run_id)
     deadline = time.time() + max_wait
     while True:

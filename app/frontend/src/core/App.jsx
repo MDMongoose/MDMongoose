@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, setViewAsGroup } from './api.js'
-import { clearCache, loadPair, prefetchPair, preloadMany, seed, swr } from './cache.js'
+import { cancelDialogPreload, clearCache, dropDialogData, dropPrefix, loadPair, preloadDialog, prefetchPair, preloadMany, replace, seed, swr } from './cache.js'
 import { Icon } from '../components/icons.jsx'
 import { Busy, RunDialog } from '../components/Dialogs.jsx'
 import { featureFor } from '../features/index.js'
@@ -32,16 +32,19 @@ export default function App() {
   const [dialog, setDialog] = useState(null)
   const [toast, setToast] = useState(null)
   const [version, setVersion] = useState(0)
+  const [full, setFull] = useState(0)   // a full reload (also re-reads the top of the hierarchy)
   const [asGroup, setAsGroup] = useState('')
-  const [editing, setEditing] = useState(false)
   const [changeParent, setChangeParent] = useState(false)
-  const saveRef = useRef(null)
   const pendingTree = useRef(null)
-  const editingRef = useRef(false)
-  editingRef.current = editing
 
   const notify = useCallback((msg, err = false) => setToast({ msg, err }), [])
-  const reload = useCallback(() => { clearCache(); setVersion((v) => v + 1); api.meta().then(setMeta).catch(() => {}) }, [])
+  // after a change: the shown node and its hierarchy refresh (cached views revalidate when shown); dialogs'
+  // cached data is dropped; the app info (NodeTypes, actions) only when asked. reload = everything, cold.
+  const refresh = useCallback(({ meta: withMeta = false } = {}) => {
+    dropDialogData(); setVersion((v) => v + 1)
+    if (withMeta) api.meta().then(setMeta).catch(() => {})
+  }, [])
+  const reload = useCallback(() => { clearCache(); setFull((f) => f + 1); setVersion((v) => v + 1); api.meta().then(setMeta).catch(() => {}) }, [])
   const treeKey = (uid) => `tree:${asGroup}:${uid}`
   const nodeKey = (uid) => `node:${asGroup}:${uid}`
   // hover / the parent of the shown node: its hierarchy and property page, in one background request
@@ -54,7 +57,7 @@ export default function App() {
     let live = true
     api.prefetch(5).then((r) => { if (live) seedHierarchy(r, asGroup) }).catch(() => {})
     return () => { live = false }
-  }, [asGroup, version])
+  }, [asGroup, full])
   useEffect(() => {
     api.me().then((m) => { setMe(m); if (!uidFromHash()) setSel({ uid: m.root, via: null }) }).catch((e) => setError(e.message))
     api.meta().then(setMeta).catch(() => {})
@@ -64,7 +67,7 @@ export default function App() {
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
-  useEffect(() => { setEditing(false); setChangeParent(false) }, [sel?.uid, sel?.via])
+  useEffect(() => { setChangeParent(false) }, [sel?.uid, sel?.via])
 
   const treeUid = sel ? (sel.via || sel.uid) : null
   useEffect(() => {
@@ -101,11 +104,25 @@ export default function App() {
     let live = true
     setError(null)
     const cached = swr(nodeKey(sel.uid), () => api.node(sel.uid),
-      (n) => { if (live && !editingRef.current) { setNode(n); setNodeBusy(false) } },
+      (n) => { if (live) { setNode(n); setNodeBusy(false) } },
       (e) => { if (live) { setNode(null); setError(e.message); setNodeBusy(false) } })
     if (cached) { setNode(cached); setNodeBusy(false) } else setNodeBusy(true)
     return () => { live = false }
   }, [sel?.uid, version, asGroup])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Refresh in the hierarchy: the shown level again from the database (the server skips its cache); the other
+  // cached levels are forgotten, so they load fresh when opened
+  const refreshTree = async () => {
+    if (!treeUid) return
+    const uid = treeUid
+    dropPrefix('tree:')
+    setTreeBusy(true)
+    try {
+      const t = await api.tree(uid, true)
+      replace(treeKey(uid), t)
+      if ((sel?.via || sel?.uid) === uid) setTree(t)
+    } catch (e) { notify(e.message, true) } finally { setTreeBusy(false) }
+  }
 
   const go = (uid, via = null, hint = null) => {
     if (hint && !via && !sel?.via && tree && !tree.pending) {
@@ -123,10 +140,24 @@ export default function App() {
 
   const runAction = async (a) => {
     const n = node
-    if (a.ui === 'edit') { setEditing((e) => !e); setChangeParent(false); return }
-    if (a.ui === 'change_parent') { setChangeParent(true); setEditing(false); return }
-    if (a.ui === 'lock') {
-      try { const r = await api.lock(n.uid); notify(`${n.name} is ${r.locked ? 'locked' : 'unlocked'}`); reload() } catch (e) { notify(e.message, true) }
+    // Edit opens its dialog (features/edit_node) like the other actions
+    if (a.ui === 'refresh') {   // the node's properties again from the database (the server skips its cache)
+      setNodeBusy(true)
+      try {
+        const fresh = await api.node(n.uid, true)
+        replace(nodeKey(n.uid), fresh)
+        dropDialogData()
+        if (sel?.uid === n.uid) setNode(fresh)
+        notify(`${fresh.name || n.name} refreshed`)
+      } catch (e) { notify(e.message, true) } finally { setNodeBusy(false) }
+      return
+    }
+    if (a.ui === 'change_parent') { setChangeParent(true); return }
+    if (a.ui === 'lock') {   // shown at once; the server confirms (or the change is undone)
+      const was = !!n.locked
+      setNode((x) => (x && x.uid === n.uid ? { ...x, locked: !was } : x))
+      try { const r = await api.lock(n.uid); notify(`${n.name} is ${r.locked ? 'locked' : 'unlocked'}`); refresh() }
+      catch (e) { setNode((x) => (x && x.uid === n.uid ? { ...x, locked: was } : x)); notify(e.message, true) }
       return
     }
     const feature = featureFor(a.ui)
@@ -135,9 +166,34 @@ export default function App() {
     notify(`No UI for action ${a.name}`, true)
   }
   const close = () => setDialog(null)
+  // the data a dialog opens with, loaded while the pointer rests on its action button (light dialogs only)
+  const hoverTimer = useRef(null)
+  const hovered = useRef(null)
+  const hoverAction = (a) => {
+    clearTimeout(hoverTimer.current)
+    const f = a.enabled && featureFor(a.ui)
+    if (!f?.preload || !node) return
+    hoverTimer.current = setTimeout(() => {
+      const p = f.preload(node, a)
+      if (p) { hovered.current = p.key; preloadDialog(p.key, p.fetch) }
+    }, 200)
+  }
+  const leaveAction = () => {
+    clearTimeout(hoverTimer.current)
+    if (hovered.current && dialog === null) cancelDialogPreload(hovered.current)
+    hovered.current = null
+  }
   const ctx = {
-    meta, actions: node?.actions || [], close, notify, reload, go,
-    done: (msg) => { close(); if (msg) notify(msg); reload() },
+    meta, actions: node?.actions || [], close, notify, reload, refresh, go, isAdmin: !!me?.is_admin && !asGroup,
+    done: (msg, opts) => { close(); if (msg) notify(msg); refresh(opts) },
+    // a simple save: the dialog closes at once, the save runs in the background; if it fails the message says
+    // so and the dialog opens again with what was entered (reopen)
+    background: ({ run, pending, ok, reopen, refreshOpts }) => {
+      close(); notify(pending)
+      Promise.resolve().then(run).then((r) => { notify(ok(r)); refresh(refreshOpts) })
+        .catch((e) => { notify(e.message, true); if (reopen) reopen() })
+    },
+    reopen: (d, initial) => setDialog({ ...d, initial }),
     open: (key, extra = {}) => setDialog({ feature: featureFor(key), node: extra.node || node, action: { ui: key } }),
   }
 
@@ -146,7 +202,7 @@ export default function App() {
   const groupNames = Object.keys(groups).sort((x, y) => (GROUP_ORDER.indexOf(x) + 99) % 99 - (GROUP_ORDER.indexOf(y) + 99) % 99)
   const lvl = me?.is_admin && !asGroup ? 'Admin' : node?.level
   const green = ['#1E6B3A', '#E6F4EA'], violet = ['#4B3A99', '#F1EEFA']
-  const pill = { Admin: violet, Governor: violet, Manager: green, Supervisor: green, Modifier: green, Reader: ['#1E3F9E', '#E8EEFC'] }[lvl] || ['#5B6370', '#F1F2F4']
+  const pill = { Admin: violet, Steward: violet, Manager: green, Supervisor: green, Modifier: green, Reader: ['#1E3F9E', '#E8EEFC'] }[lvl] || ['#5B6370', '#F1F2F4']
   const persona = asGroup || (me?.is_admin ? 'admins' : (me?.groups || []).filter((g) => g !== 'users')[0] || 'users')
   const crumbs = node ? (sel.via ? [...(tree?.ancestors || []), tree?.parent, { uid: node.uid, name: node.name }].filter(Boolean) : node.path) : []
 
@@ -170,20 +226,14 @@ export default function App() {
                   const label = a.ui === 'lock' ? (node.locked ? 'Unlock' : 'Lock') : a.name
                   const title = a.why || undefined   // only why a disabled action cannot run
                   return a.enabled
-                    ? <button key={a.uid} className="tb" title={title} aria-pressed={a.ui === 'edit' ? editing : undefined} onClick={() => runAction(a)}
-                        style={a.ui === 'edit' && editing ? { background: 'var(--accent-bg)', borderColor: 'var(--accent-line)' } : undefined}>
+                    ? <button key={a.uid} className="tb" title={title}
+                        onClick={() => { clearTimeout(hoverTimer.current); hovered.current = null; runAction(a) }}
+                        onMouseEnter={() => hoverAction(a)} onMouseLeave={leaveAction} onFocus={() => hoverAction(a)} onBlur={leaveAction}>
                         <Icon name="bolt" size={13} />{label}</button>
                     : <span key={a.uid} className="tb off" aria-disabled="true" title={title}>{label}</span>
                 })}
               </div>
             ))}
-            {editing && (
-              <>
-                <span style={{ flex: '1 1 0' }} />
-                <button className="tb" onClick={() => { setEditing(false); reload() }}>Cancel</button>
-                <button className="tb pri" onClick={() => saveRef.current && saveRef.current()}>Save</button>
-              </>
-            )}
           </div>
         </>
   )
@@ -220,15 +270,21 @@ export default function App() {
 
       <main className="main">
         <section aria-label="Hierarchy" className="card hier">
-          <Hierarchy tree={tree} sel={sel} onSelect={go} loading={treeBusy} onHover={warm} onPage={preloadViews} onManage={() => ctx.open('browse')} />
+          <Hierarchy tree={tree} sel={sel} onSelect={go} loading={treeBusy} onHover={warm} onPage={preloadViews} onManage={() => ctx.open('browse')} onRefresh={refreshTree} />
         </section>
         <section aria-label="Node properties" className="card props">
           {error && <div className="error" style={{ margin: 16 }}>{error}</div>}
           {node && (
             <Properties key={node.uid + ':' + node.modified_at} node={node} via={sel.via ? tree?.current_item : null}
-              editing={editing} saveRef={saveRef} onSaved={(msg) => { setEditing(false); notify(msg || 'Saved'); reload() }}
+              onSaved={(msg) => { notify(msg || 'Saved'); refresh({ meta: true }) }}
               changeParent={changeParent} onCloseChangeParent={() => setChangeParent(false)}
-              onMoved={(m) => { setChangeParent(false); notify(m); reload() }}
+              onMoved={(to) => {   // closes at once; the move runs in the background
+                const n = node
+                setChangeParent(false)
+                notify(`Moving ${n.name}…`)
+                api.move(n.uid, to.uid).then(() => { notify(`Moved ${n.name} under ${to.label}`); refresh() })
+                  .catch((e) => { notify(e.message, true); if (sel?.uid === n.uid) setChangeParent({ initial: to }) })
+              }}
               onGo={go} notify={notify} isAdmin={!!me?.is_admin && !asGroup} bar={bar} />
           )}
           {!node && !error && <div className="empty">Loading…</div>}
@@ -236,8 +292,9 @@ export default function App() {
         </section>
       </main>
 
-      {dialog?.feature && dialog.feature.render({ node: dialog.node, action: dialog.action, ctx })}
-      {dialog && !dialog.feature && <RunDialog node={dialog.node} action={dialog.action} onClose={() => { close(); reload() }} />}
+      {dialog?.feature && dialog.feature.render({ node: dialog.node, action: dialog.action, ctx, initial: dialog.initial,
+        reopen: (initial) => ctx.reopen(dialog, initial) })}
+      {dialog && !dialog.feature && <RunDialog node={dialog.node} action={dialog.action} onClose={(ran) => { close(); if (ran) refresh() }} />}
     </div>
   )
 }

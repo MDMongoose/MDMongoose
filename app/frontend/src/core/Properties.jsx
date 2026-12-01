@@ -1,15 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { api } from './api.js'
 import { Icon, ICON_NAMES, Tile } from '../components/icons.jsx'
-import { Busy, Dialog, Field, useBusy } from '../components/Dialogs.jsx'
+import { Dialog, Field, useBusy } from '../components/Dialogs.jsx'
 import { HELP } from './docs.js'
 import { Select } from '../components/Select.jsx'
 
-// Properties card: the node header, its properties grouped by Group / Priority, editing, Change Parent
+// Properties card: the node header, its properties grouped by Group / Priority, the UserDefined switch, Change Parent
+// (editing is the Edit dialog: features/edit_node)
 // and the definitions of NodeType, Action, PropertyType and Enum nodes.
 
-export const LEVELS = ['Reader', 'Modifier', 'Supervisor', 'Manager', 'Governor']
-const LVL_STYLE = { Admin: 'b-violet', Governor: 'b-violet', Manager: 'b-green', Supervisor: 'b-green', Modifier: 'b-green', Reader: 'b-blue', Nothing: 'b-grey' }
+export const LEVELS = ['Reader', 'Modifier', 'Supervisor', 'Manager', 'Steward']
+const LVL_STYLE = { Admin: 'b-violet', Steward: 'b-violet', Manager: 'b-green', Supervisor: 'b-green', Modifier: 'b-green', Reader: 'b-blue', Nothing: 'b-grey' }
 const PT_BASES = ['UID', 'Number', 'Float', 'String', 'Timestamp', 'Link', 'Enum', 'Array', 'Expression', 'Icon', 'Boolean', 'OwnProperty']
 const NEEDS_PARAM = { Link: 'target NodeType, e.g. Customer', Enum: 'enum root, e.g. Countries', Array: 'item NodeType or String', Expression: 'SQL, optional' }
 
@@ -27,7 +28,7 @@ export function NodePicker({ ptype, onPick, placeholder = '+ Add…', exclude = 
   )
 }
 
-function ArrayItems({ items, scalar, edit, onChange, onGo }) {
+export function ArrayItems({ items, scalar, edit, onChange, onGo }) {
   const move = (i, d) => { const a = items.slice(); const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; onChange(a) }
   return items.map((it, i) => (
     <li key={(it.uid || it.name) + i} className="chip" style={scalar ? { paddingLeft: 8 } : undefined}>
@@ -46,7 +47,7 @@ function ArrayItems({ items, scalar, edit, onChange, onGo }) {
 }
 
 /* ---------------------------------------------------------------- one value */
-function Value({ row, value, edit, onChange, onGo }) {
+export function Value({ row, value, edit, onChange, onGo }) {
   const base = row.base
   if (base === 'Link' || (base === 'Enum' && !edit)) {
     const it = value && (row.itemsDraft || row.items || [])[0]
@@ -136,7 +137,7 @@ function Value({ row, value, edit, onChange, onGo }) {
 }
 
 /* ---------------------------------------------------------------- definition editors */
-function DefsTable({ defs, edit, onChange, onGo, ptypeUid }) {
+export function DefsTable({ defs, edit, onChange, onGo, ptypeUid }) {
   const set = (i, patch) => onChange(defs.map((d, j) => (j === i ? { ...d, ...patch } : d)))
   return (
     <div>
@@ -171,7 +172,7 @@ function DefsTable({ defs, edit, onChange, onGo, ptypeUid }) {
 }
 
 /* ---------------------------------------------------------------- Steward: one table */
-const RANK = { Nothing: 0, Reader: 1, Modifier: 2, Supervisor: 3, Manager: 4, Governor: 5, Admin: 6 }
+const RANK = { Nothing: 0, Reader: 1, Modifier: 2, Supervisor: 3, Manager: 4, Steward: 5, Admin: 6 }
 export function stewardPreview(row, own) {
   const above = Object.fromEntries((row.above || []).map((a) => [a.group, a]))
   const out = []
@@ -193,7 +194,7 @@ export function stewardPreview(row, own) {
   return out
 }
 
-function StewardTable({ row, edit, own, setOwn, isAdmin }) {
+export function StewardTable({ row, edit, own, setOwn, isAdmin }) {
   const [g, setG] = useState('')
   const [lvl, setLvl] = useState('Reader')
   const shown = edit ? stewardPreview(row, own) : null
@@ -263,19 +264,11 @@ function StewardTable({ row, edit, own, setOwn, isAdmin }) {
 }
 
 /* ---------------------------------------------------------------- main */
-export default function Properties({ node, via, editing, saveRef, onSaved, changeParent, onCloseChangeParent, onMoved, onGo, notify, isAdmin, bar }) {
-  const [draft, setDraft] = useState({})
-  const [itemsDraft, setItemsDraft] = useState({})
-  const [saving, setSaving] = useState(false)
-  const [stewDraft, setStewDraft] = useState(null)   // [{group, level}] — own Steward entries being edited
-  const [defDraft, setDefDraft] = useState(null)
-  const [actDraft, setActDraft] = useState(null)
+export default function Properties({ node, via, onSaved, changeParent, onCloseChangeParent, onMoved, onGo, notify, isAdmin, bar }) {
   const [picked, setPicked] = useState(null)
   const [closed, setClosed] = useState({})
-  const [err, setErr] = useState(null)
   const def = node.definition
   const can = node.can || {}
-  const canEdit = editing && !!can.edit && !node.locked
 
   const ptypeUid = (base) => ({ UID: 'MDM-A', Number: 'MDM-B', Float: 'MDM-C', String: 'MDM-D', Timestamp: 'MDM-E', Link: 'MDM-F', Enum: 'MDM-G', Array: 'MDM-H', Expression: 'MDM-I', Icon: 'MDM-J', Boolean: 'MDM-K' }[base])
 
@@ -313,27 +306,8 @@ export default function Properties({ node, via, editing, saveRef, onSaved, chang
     return [...m.values()].sort((a, b) => a.prio - b.prio || a.i - b.i)
   }, [rows])
 
-  const defs = defDraft || (def?.property_defs || []).map((d) => ({ name: d.name, base: d.base, param: d.param, group: d.group, priority: d.priority }))
-  const acts = actDraft || def?.actions || []
-
-  saveRef.current = async () => {
-    if (saving) return
-    setErr(null)
-    setSaving(true)
-    try {
-      const changes = { ...draft }
-      if (stewDraft) changes.Steward = stewDraft.length ? (await api.resolvePermissions(stewDraft)).uids : []
-      if (Object.keys(changes).length) await api.edit(node.uid, changes, node.modified_at)
-      if (def?.kind === 'NodeType' && (defDraft || actDraft)) {
-        const fresh = Object.keys(draft).length ? await api.node(node.uid) : node
-        await api.saveNodeType(node.uid, { property_defs: defs, actions: acts.map((a) => a.uid), expected: fresh.modified_at })
-      }
-      const any = Object.keys(draft).length || stewDraft || defDraft || actDraft
-      onSaved(any ? `Saved the changes of ${node.name}` : 'Nothing to save')
-      if (!any) setSaving(false)
-    } catch (e) { setErr(e.message); setSaving(false) }
-  }
-  useEffect(() => { setSaving(false) }, [node])
+  const defs = (def?.property_defs || []).map((d) => ({ name: d.name, base: d.base, param: d.param, group: d.group, priority: d.priority }))
+  const acts = def?.actions || []
 
   const toggleUd = async (p) => {
     const on = !p.user_defined
@@ -357,7 +331,6 @@ export default function Properties({ node, via, editing, saveRef, onSaved, chang
             <div className="meta">
               <span className="mono">{node.uid}</span><span aria-hidden="true">·</span><span>{typeList}</span>
               {node.locked && <span className="flag locked">LOCKED</span>}
-              {editing && <span className="flag editing">EDITING</span>}
             </div>
           </div>
         </div>
@@ -365,7 +338,6 @@ export default function Properties({ node, via, editing, saveRef, onSaved, chang
       </div>
 
       {bar && <div className="pbar">{bar}</div>}
-      <Busy show={saving} label="Saving…" />
       {node.link && (
         <div role="note" className="banner">
           <Icon name="link" size={15} />
@@ -375,9 +347,7 @@ export default function Properties({ node, via, editing, saveRef, onSaved, chang
           {!node.link.deleted && <button className="tb" style={{ minHeight: 28 }} onClick={() => onGo(node.link.target)}>Go to origin</button>}
         </div>
       )}
-      {changeParent && <ChangeParent node={node} onClose={onCloseChangeParent} onMoved={onMoved} />}
-      {editing && !canEdit && <div className="banner" style={{ borderColor: '#F2B8B0', background: 'var(--red-bg)', color: 'var(--red)' }}>{node.locked ? 'This node is locked — unlock it to edit.' : `You are ${node.level} here — editing needs Modifier or above.`}</div>}
-      {err && <div className="error" style={{ margin: '14px 20px 0' }}>{err}</div>}
+      {changeParent && <ChangeParent node={node} onClose={onCloseChangeParent} onMoved={onMoved} initial={changeParent.initial} />}
 
       <div className="ptable-wrap">
         <div className="ptable-box">
@@ -398,12 +368,9 @@ export default function Properties({ node, via, editing, saveRef, onSaved, chang
                     const key = p.name + '|' + p.ptype
                     const isPicked = picked === key
                     const shared = (p.defined_by || []).length > 1
-                    const gov = p.group === 'Governance' && !can.govern
-                    const ed = canEdit && !p.read_only && !gov
-                    const value = p.name in draft ? draft[p.name] : p.value
-                    const pRow = { ...p, itemsDraft: itemsDraft[p.name] }
+                    const value = p.value
                     return (
-                      <tr key={key} className={`prow ${isPicked ? 'picked' : ''} ${p.name in draft || (p.name === 'Steward' && stewDraft) ? 'dirty' : ''}`}
+                      <tr key={key} className={`prow ${isPicked ? 'picked' : ''}`}
                         onClick={(e) => { if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON', 'OPTION', 'LABEL'].includes(e.target.tagName) || e.target.closest('button,label,.picker')) return; setPicked(isPicked ? null : key) }}>
                         <td className="pn">
                           <div className="pname">{p.name}
@@ -434,20 +401,18 @@ export default function Properties({ node, via, editing, saveRef, onSaved, chang
                           )}
                         </td>
                         <td>
-                          {p.base === 'Defs' ? <DefsTable defs={defs} edit={canEdit && def.editable} onChange={setDefDraft} onGo={onGo} ptypeUid={ptypeUid} />
+                          {p.base === 'Defs' ? <DefsTable defs={defs} onGo={onGo} ptypeUid={ptypeUid} />
                             : p.base === 'Actions' ? (
                               <ol className="arr">
-                                <ArrayItems items={acts} edit={canEdit && def.editable} onGo={onGo} onChange={setActDraft} />
-                                {canEdit && def.editable && <li><NodePicker ptype="Array(Node)" placeholder="+ Add action…" exclude={acts.map((a) => a.uid)} onPick={(o) => setActDraft([...acts, { uid: o.uid, name: o.name }])} /></li>}
+                                <ArrayItems items={acts} onGo={onGo} />
                               </ol>)
                               : p.base === 'Implemented' ? <span style={{ fontSize: 13 }}><code className="mono" style={{ background: 'var(--bg)', borderRadius: 4, padding: '3px 6px' }}>count(*) WHERE array_contains(Types, '{node.uid}')</code> = <strong>{def.implemented_by} node(s)</strong></span>
                                 : p.base === 'Code' ? <pre className="code">{def.code}</pre>
                                 : p.base === 'Sql' ? <pre className="code" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{def.sql}</pre>
                                   : p.base === 'Assigned' ? <ol className="arr"><ArrayItems items={def.assigned_to} onGo={onGo} /></ol>
-                                      : p.name === 'Steward' && p.own ? <StewardTable row={p} edit={ed} isAdmin={isAdmin}
-                                          own={stewDraft || p.own.map((o) => ({ group: o.group, level: o.level }))} setOwn={setStewDraft} />
-                                      : <Value row={pRow} value={value} edit={ed} onGo={onGo}
-                                        onChange={(v, items) => { setDraft((d) => ({ ...d, [p.name]: v })); if (items) setItemsDraft((x) => ({ ...x, [p.name]: items })) }} />}
+                                      : p.name === 'Steward' && p.own ? <StewardTable row={p} isAdmin={isAdmin}
+                                          own={p.own.map((o) => ({ group: o.group, level: o.level }))} setOwn={() => {}} />
+                                      : <Value row={p} value={value} onGo={onGo} onChange={() => {}} />}
                           {p.perms && !p.own && (
                             <div className="minibox">
                               <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -481,17 +446,15 @@ export default function Properties({ node, via, editing, saveRef, onSaved, chang
 /* ---------------------------------------------------------------- change parent */
 // A dialog with one dropdown of the possible parents: the current parent is selected; the list holds the nodes
 // whose Allowed Child Type accepts this node's types (or that have none), searched in the database, 40 at a time.
-function ChangeParent({ node, onClose, onMoved }) {
+function ChangeParent({ node, onClose, onMoved, initial }) {
   const cur = node.path.at(-2)
-  const [val, setVal] = useState(cur?.uid || '')
-  const [label, setLabel] = useState(cur?.name || '')
-  const [busy, err, run] = useBusy()
+  const [val, setVal] = useState(initial?.uid || cur?.uid || '')
+  const [label, setLabel] = useState(initial?.label || cur?.name || '')
+  const [busy, err] = useBusy()
   const fetchParents = async (q, offset, limit) => (await api.validParents(node.uid, q, offset, limit))
     .map((o) => ({ value: o.uid, label: `${o.name}${o.current ? ' (current parent)' : ''}`, sub: `${o.uid}${o.path ? ' · ' + o.path : ''}` }))
-  const apply = () => run(async () => {
-    await api.move(node.uid, val)
-    onMoved(`Moved ${node.name} under ${label.replace(' (current parent)', '')}`)
-  })
+  // the dialog closes at once; the move runs in the background (onMove), and this dialog opens again if it fails
+  const apply = () => onMoved({ uid: val, label: label.replace(' (current parent)', '') })
   return (
     <Dialog title={`Change Parent · ${node.name}`} size="sm" onClose={onClose} busy={busy} busyLabel="Moving…" help={HELP.change_parent}
       footer={<div className="r"><button className="btn" onClick={onClose}>Cancel</button>

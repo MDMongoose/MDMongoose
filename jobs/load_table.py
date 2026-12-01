@@ -18,7 +18,7 @@ writes a row to mdm_core.mdm_log.
 
 import json
 
-from _common import log_sink, repo_for, setup
+from _common import catch_up_index, log_sink, repo_for, setup
 
 args, spark = setup("table_uid", "user", "run_pipeline", "pipeline_id", "export_job_id", "exports", "step", "job_id",
                     table_uid="all", user="mdm_load", run_pipeline="true", step="all")
@@ -96,3 +96,5 @@ else:   # all, in this one task
     for t in tables:
         load_one(t)
     after(tables)
+if step != "prepare":
+    catch_up_index(spark, args.catalog)   # the loaded records can be searched in the app at once

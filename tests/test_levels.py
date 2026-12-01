@@ -25,7 +25,7 @@ FAMILY = to_uid(3005)  # ProDrill 18V (Product Family) with 5 products
 def svc():
     repo = MemoryRepo(all_seed("workspace", "mdm_staging", demo=True))
     s = MdmService(repo, Catalog(repo))
-    levels = ["Reader", "Modifier", "Supervisor", "Manager", "Governor"]
+    levels = ["Reader", "Modifier", "Supervisor", "Manager", "Steward"]
     uids = s.resolve_permissions(ADMIN, [{"group": "users", "level": "Reader"}]
                                  + [{"group": lv.lower() + "s", "level": lv} for lv in levels])
     root = repo.get(K.ROOT)
@@ -45,11 +45,11 @@ def test_levels_and_action_states(svc):
     assert not acts["add_child"]["enabled"] and acts["add_child"]["why"] == "needs Manager — you have Modifier"
     assert not acts["lock"]["enabled"] and acts["lock"]["required_level"] == "Supervisor"
     r = svc.node_view(who("Reader"), PRODUCT)
-    assert [a["ui"] for a in r["actions"] if a["enabled"]] == ["export"]
+    assert [a["ui"] for a in r["actions"] if a["enabled"]] == ["export", "refresh"]
     assert svc.node_view(ADMIN, PRODUCT)["level"] == "Admin"
 
 
-def test_modifier_supervisor_manager_governor(svc):
+def test_modifier_supervisor_manager_steward(svc):
     svc.edit(who("Modifier"), FAMILY, {"Code": "X-1"})
     with pytest.raises(Forbidden):
         svc.add_child(who("Modifier"), FAMILY, "New", ["Product"])
@@ -66,7 +66,7 @@ def test_modifier_supervisor_manager_governor(svc):
     svc.delete(who("Manager"), kid)
     with pytest.raises(Forbidden):
         svc.edit(who("Manager"), FAMILY, {"Steward": []})
-    svc.edit(who("Governor"), FAMILY, {"Owner": "product-team"})
+    svc.edit(who("Steward"), FAMILY, {"Owner": "product-team"})
     assert svc.repo.get(FAMILY)["owner"] == "product-team"
 
 
@@ -163,3 +163,24 @@ def test_enum_values_are_looked_up_not_listed(svc):
     medium = rows["Size"]["value"]
     named = [g for g in gets if medium in g[1]]
     assert len(named) == 1 and named[0][0] == "many"     # the shown values: one batched lookup, nothing per value
+
+
+def test_governor_is_called_steward():
+    import copy
+
+    from mdm.permissions import LEVEL_UIDS, STEWARD, level_of
+    from mdm.repo import MemoryRepo
+    from mdm.seed import all_seed, rename_governor
+    assert level_of("Governor") == level_of("Steward") == STEWARD          # the old name still reads
+    seeds = all_seed("workspace", "mdm_staging", demo=False)
+    assert next(n for n in seeds if n["uid"] == LEVEL_UIDS[STEWARD])["name"] == "Steward"
+    old = [dict(copy.deepcopy(n), name="Governor") if n["uid"] == LEVEL_UIDS[STEWARD] else n for n in seeds]
+    repo = MemoryRepo(old)
+    from mdm.model import K, new_node
+    grant = new_node(990001, "data-owners · Governor", [K.NT_PERMISSION], repo.get(K.SYS_PERMISSIONS),
+                     properties={"Group": "data-owners", "Level": LEVEL_UIDS[STEWARD]})
+    repo.upsert([grant], "t")
+    assert rename_governor(repo)
+    assert repo.get(LEVEL_UIDS[STEWARD])["name"] == "Steward"
+    assert repo.get(grant["uid"])["name"] == "data-owners · Steward"
+    assert rename_governor(repo) == []
