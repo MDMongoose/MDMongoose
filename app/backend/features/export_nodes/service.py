@@ -19,9 +19,24 @@ class ExportNodesService:
         from mdm import exports
         cat = self._cat()
         name_of = cat.namer()
+        p = n.setdefault("properties", {})
+        # defaults, so a node saves as soon as it gets the Export type: a CSV file (no SQL object is created
+        # before it runs) of the node's own branch, under a name no other Export node uses
+        if not p.get("Export Type"):
+            p["Export Type"] = _uid(1384)   # CSV
+        if not p.get("Root Node"):
+            p["Root Node"] = n["uid"]
+        others = exports.export_nodes(self.repo)
+        if not (p.get("Object Name") or "").strip():
+            kind = exports.spec_of(n, name_of)["kind"]
+            base = exports.default_name(n["name"])
+            taken = {exports.spec_of(o, name_of)["name"] for o in others if o["uid"] != n["uid"]
+                     and (exports.spec_of(o, name_of)["kind"] in ("mv", "view")) == (kind in ("mv", "view"))}
+            p["Object Name"] = base if base not in taken and base not in exports.RESERVED \
+                else f"{base[:90]}_{n['uid'].lower().replace('-', '_')}"
         spec = exports.spec_of(n, name_of)
-        exports.validate(spec, n["uid"], exports.export_nodes(self.repo), name_of)
-        root = self.repo.get(spec["root"])
+        exports.validate(spec, n["uid"], others, name_of)
+        root = self.repo.get(spec["root"]) or (n if spec["root"] == n["uid"] else None)   # itself: maybe new
         if not root:
             raise RuleError("the Root Node does not exist")
         if self._level(user, chain_of(self.repo, root)) < READER:
@@ -38,7 +53,6 @@ class ExportNodesService:
                               "WHERE table_schema = :s AND table_name = :n", {"s": names.EXPORT, "n": spec["name"]})
                 if hit:
                     raise RuleError(f"{self.catalog_name}.{names.EXPORT}.{spec['name']} already exists — choose another Object Name")
-        p = n.setdefault("properties", {})
         for k, v in (("Include Properties", True), ("Include UIDs", True), ("Balanced Flag", False),
                      ("Balanced", _uid(1361))):
             if p.get(k) in (None, ""):

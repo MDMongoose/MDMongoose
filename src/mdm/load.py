@@ -26,23 +26,31 @@ def dataset_key(table_node: dict) -> str:
     return f"{safe}_{table_node['uid_num']}"
 
 
-TRANSFORMS = {
-    "": lambda v: v, "none": lambda v: v, "—": lambda v: v,
-    "trim()": lambda v: v.strip(), "upper()": lambda v: v.upper(), "lower()": lambda v: v.lower(),
-    "upper(trim())": lambda v: v.strip().upper(), "title()": lambda v: v.title(),
-}
+# Column Mapping entries: "<SQL expression> => <property of the Record Type>", e.g. "upper(trim(NAME1)) => Name".
+# The expression is Databricks SQL over the source row: a column name, or any expression of its columns.
+# Entries of earlier versions, "<column> => <property> | <transform>", are read as the same expression.
+OLD_TRANSFORMS = {"trim()": "trim({c})", "upper()": "upper({c})", "lower()": "lower({c})",
+                  "upper(trim())": "upper(trim({c}))", "title()": "initcap({c})"}
 DELETE_SOFT, DELETE_HARD, DELETE_KEEP = to_uid(1371), to_uid(1372), to_uid(1373)
+_PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def parse_mapping_entry(entry: str) -> tuple[str, str, str]:
-    """'NAME1 => Legal Name | trim()' -> ('NAME1', 'Legal Name', 'trim()')."""
-    src, _, rest = entry.partition("=>")
-    prop, _, tr = rest.partition("|")
-    return src.strip(), (prop.strip() or src.strip()), tr.strip()
+def parse_mapping_entry(entry: str) -> tuple[str, str]:
+    """'upper(NAME1) => Legal Name' -> ('upper(NAME1)', 'Legal Name');
+    the old 'NAME1 => Legal Name | trim()' -> ('trim(NAME1)', 'Legal Name')."""
+    expr, _, rest = entry.rpartition("=>")
+    expr, prop = expr.strip(), rest.strip()
+    head, sep, tr = rest.rpartition("|")
+    if sep and tr.strip().lower() in OLD_TRANSFORMS | {"—": "", "none": ""}:
+        prop = head.strip()
+        tmpl = OLD_TRANSFORMS.get(tr.strip().lower())
+        if tmpl:
+            expr = tmpl.format(c=expr if _PLAIN.fullmatch(expr) else "`" + expr.replace("`", "``") + "`")
+    return expr, (prop or expr)
 
 
-def mapping_entry(src: str, prop: str, transform: str = "") -> str:
-    return f"{src} => {prop}" + (f" | {transform}" if transform and transform not in ("—", "none") else "")
+def mapping_entry(expression: str, prop: str) -> str:
+    return f"{expression.strip()} => {prop.strip()}"
 
 
 def table_config(table_node: dict) -> dict:
@@ -52,7 +60,7 @@ def table_config(table_node: dict) -> dict:
         "keys": list(p.get("Keys") or []), "record_type": p.get("Record Type"),
         "expectations": list(p.get("Expectations") or []), "load_mode": p.get("Load Mode"),
         "name_expression": p.get("Name Expression") or "",
-        "mapping": [parse_mapping_entry(e) for e in (p.get("Column Mapping") or []) if "=>" in e],
+        "mapping": [m for m in (parse_mapping_entry(e) for e in (p.get("Column Mapping") or []) if "=>" in e) if m[0]],
         "delete_mode": p.get("Delete Mode") or DELETE_SOFT, "schedule": p.get("Schedule") or "",
         "record_icon": p.get("Record Icon"), "run_golden": bool(p.get("Run Golden After Load")),
     }
@@ -82,19 +90,87 @@ def eval_name(expr: str, row: dict) -> str | None:
     return s or None
 
 
+NOT_LOADED = "no Record Type — nothing is loaded until one is chosen in Configure Load"
+
+
+def not_loaded(cfg: dict) -> str | None:
+    """Why a Table is not loaded, or None. Without a Record Type nothing is mapped, so nothing is loaded."""
+    return None if cfg.get("record_type") else NOT_LOADED
+
+
+def default_mapping(props: list[str], columns: list[str]) -> list[str]:
+    """Mapping 1:1: every property that has a column of exactly the same name gets that column."""
+    have = set(columns)
+    return [mapping_entry(p if _PLAIN.fullmatch(p) else "`" + p.replace("`", "``") + "`", p) for p in props if p in have]
+
+
+def explicit_mappings(repo: NodeRepo, columns_of, user: str = "mdm_init") -> list[str]:
+    """Upgrade: earlier versions loaded every source column when a Table had no Column Mapping; now only mapped
+    properties load. Such Tables get the Mapping 1:1 of their Record Type (properties with a column of the same
+    name), so they load what they loaded before for those properties. `columns_of(table_name)` lists the columns
+    of a source table. Returns notes."""
+    notes = []
+    for t in repo.by_types([K.NT_TABLE]):
+        p = t["properties"] or {}
+        if not p.get("Table Name") or p.get("Column Mapping"):
+            continue
+        if not p.get("Record Type"):
+            notes.append(f"Table {t['name']} ({t['uid']}): {NOT_LOADED}")
+            continue
+        rt = repo.get(p["Record Type"])
+        props = [d["name"] for d in ((rt or {}).get("properties") or {}).get("property_defs", []) if d.get("name")]
+        try:
+            cols = list(columns_of(p["Table Name"]))
+        except Exception as e:  # noqa: BLE001 - the source is not there (yet): mapped at the next run
+            notes.append(f"Table {t['name']} ({t['uid']}): no mapping yet, {p['Table Name']} not readable ({e})")
+            continue
+        mapping = default_mapping(props, cols)
+        repo.upsert([dict(t, properties={**p, "Column Mapping": mapping})], user)
+        notes.append(f"Table {t['name']} ({t['uid']}): mapped 1:1 — {len(mapping)} of {len(props)} properties")
+    return notes
+
+
 def map_row(cfg: dict, data: dict) -> dict:
-    """Source columns -> Record properties (Column Mapping, transforms). Without a mapping every
-    column becomes a property with its own name."""
+    """Source columns -> Record properties: only the mapped ones (Column Mapping)."""
+    return map_rows(cfg, [data])[0]
+
+
+def map_rows(cfg: dict, rows: list[dict]) -> list[dict]:
+    """map_row for many rows. An expression that is a column name takes the value; any other expression is
+    evaluated as SQL over the rows (DuckDB here; Databricks SQL in the load job and the warehouse preview).
+    Raises ValueError naming the property whose expression fails."""
     if not cfg["mapping"]:
-        return dict(data)
-    props = {}
-    for src, prop, tr in cfg["mapping"]:
-        v = data.get(src)
-        if v is not None:
-            fn = TRANSFORMS.get(tr.lower(), TRANSFORMS[""])
-            v = fn(str(v))
-        props[prop] = v
-    return props
+        return [{} for _ in rows]   # nothing mapped, nothing loaded
+    cols = list(dict.fromkeys(c for r in rows for c in r))
+    exprs = [(e, p) for e, p in cfg["mapping"]]
+    computed = {i: e for i, (e, _) in enumerate(exprs) if e not in cols and e.strip("`") not in cols}
+    values: dict[int, list] = {}
+    if computed and rows:
+        values = _evaluate(computed, cols, rows, exprs)
+    out = []
+    for r_i, r in enumerate(rows):
+        props = {}
+        for i, (e, prop) in enumerate(exprs):
+            v = values[i][r_i] if i in values else r.get(e, r.get(e.strip("`")))
+            props[prop] = None if v is None else str(v)
+        out.append(props)
+    return out
+
+
+def _evaluate(computed: dict[int, str], cols: list[str], rows: list[dict], exprs) -> dict[int, list]:
+    import duckdb
+    import pyarrow as pa
+    con = duckdb.connect()
+    tbl = pa.table({c: pa.array([None if r.get(c) is None else str(r.get(c)) for r in rows], pa.string()) for c in cols})
+    con.register("src", tbl)
+    out = {}
+    for i, e in computed.items():
+        try:
+            got = con.execute(f"SELECT CAST(({e.replace('`', chr(34))}) AS VARCHAR) FROM src").fetchall()
+        except Exception as err:  # noqa: BLE001
+            raise ValueError(f"mapping of {exprs[i][1]}: {e} — {str(err).splitlines()[0]}") from err
+        out[i] = [g[0] for g in got]
+    return out
 
 
 def source_key(row: dict, keys: list[str]) -> str:
@@ -116,6 +192,8 @@ def merge_records(repo: NodeRepo, table_node: dict, rows: list[dict], user: str 
                   full_snapshot: bool | None = None) -> dict:
     """rows: dicts of source columns plus `_record_hash`. Returns counts."""
     cfg = table_config(table_node)
+    if not_loaded(cfg):
+        return {"skipped": not_loaded(cfg), "inserted": 0, "updated": 0, "deleted": 0}
     if full_snapshot is None:
         full_snapshot = cfg["load_mode"] != LOAD_INCREMENTAL
     if not cfg["keys"]:
@@ -128,6 +206,10 @@ def merge_records(repo: NodeRepo, table_node: dict, rows: list[dict], user: str 
     fp = hashlib.sha256(repr((cfg["mapping"], cfg["name_expression"], types)).encode()).hexdigest()[:8]
     stamp = now_iso()
     new_rows, changed = [], []
+    datas = [{k: (None if v is None else str(v)) for k, v in row.items() if not k.startswith("_")} for row in rows]
+    mapped: dict[str, dict] = {}   # source key → properties, all rows mapped at once (SQL expressions)
+    for data, props in zip(datas, map_rows(cfg, datas)):
+        mapped.setdefault(source_key(data, cfg["keys"]), props)
     seen = set()
     for row in rows:
         h = f"{row.get('_record_hash')}:{fp}"
@@ -136,7 +218,7 @@ def merge_records(repo: NodeRepo, table_node: dict, rows: list[dict], user: str 
         if key in seen:
             continue
         seen.add(key)
-        props = map_row(cfg, data)
+        props = mapped[key]
         cur = existing.get(key)
         if cur is None:
             new_rows.append((key, h, data, props))

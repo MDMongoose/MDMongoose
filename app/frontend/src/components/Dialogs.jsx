@@ -79,6 +79,18 @@ export function Dialog({ title, sub, onClose, children, footer, size = '', label
   )
 }
 
+// The UserDefined switch after a property in the Edit and Add Child dialogs: checked, loads and golden-record
+// runs do not overwrite the value.
+export function UserDefinedCheck({ checked, onChange, disabled, name }) {
+  return (
+    <label className="udcheck" title={disabled ? 'not applicable — the value is maintained by the system'
+      : 'UserDefined: loads and golden-record runs do not overwrite this value'}>
+      <input type="checkbox" checked={!!checked} disabled={disabled} aria-label={`UserDefined ${name}`} onChange={(e) => onChange(e.target.checked)} />
+      UserDefined
+    </label>
+  )
+}
+
 export function useBusy() {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
@@ -86,32 +98,52 @@ export function useBusy() {
   return [busy, err, run, setErr]
 }
 
-export function useRun(node, action) {
+export const RUN_DONE = ['SUCCESS', 'FAILED', 'CANCELED']
+
+// A job action of a dialog. On open it shows the last run of the action on the node (running or finished, started
+// here or by anyone / any schedule), and follows it while it runs. `watch` overrides what is looked up
+// ({ nodes, activities, action, flows } — see api.lastRun).
+export function useRun(node, action, watch) {
   const [run, setRun] = useState(null)
   const [err, setErr] = useState(null)
+  const [mine, setMine] = useState(false)   // started in this dialog
   const timer = useRef()
+  const look = watch || (node?.uid && action?.uid ? { nodes: [node.uid], action: action.uid } : null)
+  const lookKey = look ? JSON.stringify(look) : ''
+  useEffect(() => {
+    if (!look) return
+    let live = true
+    api.lastRun(look).then((r) => { if (live && r.run) setRun((cur) => cur || r.run) }).catch(() => {})
+    return () => { live = false }
+  }, [lookKey])  // eslint-disable-line react-hooks/exhaustive-deps
   const start = async (options) => {
     setErr(null)
-    try { setRun(await api.runAction(node.uid, action.uid, options)) } catch (e) { setErr(e.message) }
+    try { setRun(await api.runAction(node.uid, action.uid, options)); setMine(true) } catch (e) { setErr(e.message) }
   }
   useEffect(() => {
-    if (!run || ['SUCCESS', 'FAILED', 'CANCELED'].includes(run.state)) return
-    timer.current = setTimeout(() => api.run(run.run_id).then(setRun).catch((e) => setErr(e.message)), 2000)
+    if (!run || RUN_DONE.includes(run.state)) return
+    timer.current = setTimeout(() => api.run(run.run_id)
+      .then((st) => setRun((prev) => ({ ...prev, ...st, started_at: prev?.started_at || st.started_at })))
+      .catch((e) => setErr(e.message)), 2000)
     return () => clearTimeout(timer.current)
   }, [run])
-  const done = run && ['SUCCESS', 'FAILED', 'CANCELED'].includes(run.state)
-  return { run, err, start, done, running: run && !done }
+  const done = !!run && RUN_DONE.includes(run.state)
+  return { run, err, start, done, running: !!run && !done, mine, doneHere: mine && done }
 }
 
-export function RunStatus({ run, err }) {
+export const when = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '')
+
+// The state of a run, when it started (and by whom) and when it finished.
+export function RunStatus({ run, err, label }) {
   if (err) return <div className="runbar fail">{err}</div>
   if (!run) return null
   const ok = run.state === 'SUCCESS', fail = ['FAILED', 'CANCELED'].includes(run.state)
   return (
-    <div className={`runbar ${ok ? 'ok' : fail ? 'fail' : ''}`}>
+    <div className={`runbar ${ok ? 'ok' : fail ? 'fail' : ''}`} style={{ flexWrap: 'wrap' }}>
       {!ok && !fail && <span className="spin" />}
-      <strong>{run.state}</strong>
-      <span className="mono" style={{ fontSize: 11.5, whiteSpace: 'pre-wrap', flex: 1 }}>{run.message || (ok || fail ? '' : 'serverless job starting — about a minute on Free Edition')}</span>
+      <strong>{label ? `${label} · ` : ''}{run.state}</strong>
+      <span style={{ fontSize: 12 }}>{run.started_at ? `started ${when(run.started_at)}` : ''}{run.triggered_by ? ` by ${run.triggered_by}` : ''}{(ok || fail) && run.finished_at ? ` · finished ${when(run.finished_at)}` : ''}</span>
+      {run.message && <span className="mono" style={{ fontSize: 11.5, whiteSpace: 'pre-wrap', flex: '1 1 100%' }}>{run.message}</span>}
       {run.url && <a href={run.url} target="_blank" rel="noreferrer">Open run</a>}
     </div>
   )
@@ -129,15 +161,15 @@ export function ConfirmDialog({ title, text, confirm = 'OK', danger, onClose, on
 }
 
 export function RunDialog({ node, action, onClose }) {
-  const { run, err, start, done, running } = useRun(node, action)
+  const { run, err, start, running, mine } = useRun(node, action)
   const what = action.ui === 'load_children'
     ? 'Refreshes only this table in the load pipeline (refresh selection), then merges changed records into MDMNodes by record hash. Values marked UserDefined are kept. If “Run golden-record build after each load” is set, the golden records that use this table are refreshed too.'
     : `Runs “${action.name}” on ${node.name} as a Databricks job.`
   return (
-    <Dialog title={`${action.name}`} sub={<>{node.name} <span className="mono">{node.uid}</span></>} onClose={onClose} size="sm"
+    <Dialog title={`${action.name}`} sub={<>{node.name} <span className="mono">{node.uid}</span></>} onClose={() => onClose(mine)} size="sm"
       help={action.ui === 'load_children' ? HELP.load_children : HELP.action}
-      footer={<div className="r">{!run ? <><button className="btn" onClick={onClose}>Cancel</button><button className="btn pri" onClick={() => start()}><Icon name="bolt" size={13} />Run</button></>
-        : <button className="btn pri" onClick={onClose} disabled={running && !err}>{done ? 'Close' : 'Running…'}</button>}</div>}>
+      footer={<div className="r"><button className="btn" onClick={() => onClose(mine)}>Close</button>
+        <button className="btn pri" disabled={running} onClick={() => start()}><Icon name="bolt" size={13} />{running ? 'Running…' : 'Run'}</button></div>}>
       <div className="dbody">
         <div style={{ fontSize: 13, color: 'var(--ink-2)' }}>{what}</div>
         <RunStatus run={run} err={err} />

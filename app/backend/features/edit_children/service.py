@@ -6,7 +6,7 @@ from mdm import links as lk
 from mdm.flatten import SKIP_IN_GRID, flatten
 from mdm.hierarchy import RuleError, allowed_child_types, chain_of, check_child_types, check_depth
 from mdm.model import READ_ONLY_PROPERTIES, K, new_node, parse_ptype
-from mdm.permissions import GOVERNOR, LEVEL_NAMES, READER, User
+from mdm.permissions import STEWARD, LEVEL_NAMES, READER, User
 
 from ...core.service import (
     PAGE,
@@ -66,7 +66,7 @@ class EditChildrenService:
                 "can_edit": level >= self._action_level(K.A_EDIT_CHILDREN) and not node["locked"],
                 "can_add": level >= self._action_level(K.A_ADD_CHILD) and not node["locked"],
                 "can_delete": level >= self._action_level(K.A_DELETE) and not node["locked"],
-                "can_govern": level >= GOVERNOR,
+                "can_govern": level >= STEWARD,
                 "allowed_child_types": [{"uid": a, "name": cat.namer()(a)} for a in allowed],
                 "default_types": allowed[:1] or [K.NT_FOLDER]}
 
@@ -99,8 +99,8 @@ class EditChildrenService:
         resolve = cat.resolver()
         gov = sorted({k for c in changes for k in list((c.get("values") or {})) + list(c.get("user_defined") or {})
                       if k in ("Owner", "Steward")})
-        if gov and level < GOVERNOR:
-            raise Forbidden(f"changing {', '.join(gov)} needs Governor (you have {LEVEL_NAMES[level]})")
+        if gov and level < STEWARD:
+            raise Forbidden(f"changing {', '.join(gov)} needs Steward (you have {LEVEL_NAMES[level]})")
         wanted = {c["uid"] for c in changes if c.get("uid")} | {c["parent_uid"] for c in changes if c.get("parent_uid")}
         wanted |= set(deletes or [])
         known = {k: v for k, v in self.repo.get_many(sorted(wanted - {uid})).items() if uid in v["path"]}
@@ -168,7 +168,7 @@ class EditChildrenService:
             return {"saved": 0, "errors": errors}
         for n in out_nodes.values():
             self._sync_kind(n)
-        self.repo.upsert(list(out_nodes.values()), user.name, expected or None)
+        self._save_from_dialog(list(out_nodes.values()), user, expected or None)
         if any((n["properties"] or {}).get("kind") == "Enum" for n in out_nodes.values()):
             cat.invalidate()
         removed = sum(self.repo.soft_delete_subtree(d, True, user.name) for d in doomed)

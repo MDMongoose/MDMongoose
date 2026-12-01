@@ -76,7 +76,7 @@ class MatchingService:
         model = spec.model
         draft = rp.get("_model_draft")
         draft = json.loads(draft) if isinstance(draft, str) and draft else None
-        q = mr.review_queue(self.repo, rule["uid"], limit=500)
+        q = mr.review_queue(self.repo, rule["uid"], limit=15)   # sample pairs for the pair test; totals by count
         from mdm.matching import splink_model
         return {
             "uid": rule["uid"], "name": rule["name"], "modified_at": rule["modified_at"],
@@ -181,7 +181,7 @@ class MatchingService:
         for c in kids.values():
             if (K.NT_MATCH_FIELD in c["types"] or K.NT_FUZZY_RULE in c["types"]) and c["uid"] not in keep:
                 writes.append(dict(c, is_deleted=True))
-        self.repo.upsert(writes, user.name, {uid: body["expected"]} if body.get("expected") else None)
+        self._save_from_dialog(writes, user, {uid: body["expected"]} if body.get("expected") else None)
         return {"saved": len(writes), "needs_full": True}
 
     def match_clean_preview(self, user, uid: str, body: dict) -> dict:
@@ -225,9 +225,10 @@ class MatchingService:
         return mr.blocking_stats(self.repo, rule["uid"], self._match_overrides(body))
 
     # ------------------------------------------------------------------ review / details / decisions
-    def match_review(self, user, uid: str) -> dict:
+    def match_review(self, user, uid: str, part: str = "open") -> dict:
+        """part: open | decided — the first 200 pairs of that tab (the database sorts and limits) and the totals."""
         node, rule = self._check_on(user, uid, None)
-        out = mr.review_queue(self.repo, rule["uid"])
+        out = mr.review_queue(self.repo, rule["uid"], parts=(part if part in ("open", "decided") else "open",))
         level = self._level(user, chain_of(self.repo, node))
         out["can_decide"] = level >= self._action_level(K.A_REVIEW_MATCHES)
         return out

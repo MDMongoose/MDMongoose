@@ -21,11 +21,21 @@ def api_golden_run(uid: str, request: Request):
     return svc().golden_run_view(me(request), uid)
 
 
+@router.get("/api/golden-run/{uid}/pairs")
+def api_golden_run_pairs(uid: str, request: Request):
+    """The Review step's pairs and totals (loaded after the dialog opened)."""
+    return svc().golden_run_pairs(me(request), uid)
+
+
 @router.post("/api/golden-run/{uid}/run")
 def api_golden_run_start(uid: str, request: Request, body: dict[str, Any] = Body(default={})):
     user = me(request)
-    _, steps = svc().golden_run_steps(user, uid, body)
-    return start_flow(steps, user)
+    master, steps = svc().golden_run_steps(user, uid, body)
+    mp = master.get("properties") or {}
+    out = start_flow(steps, user)
+    rec = runner().remember(out["run_id"], [uid, master["uid"], mp.get("Match Rule"), mp.get("Survivorship Rule")],
+                            user.name, flow=True, preview=bool(body.get("preview")))
+    return {**out, "started_at": rec["started_at"], "triggered_by": user.name, "preview": bool(body.get("preview"))}
 
 
 def compile_steps(steps: list[dict]) -> list[dict]:
@@ -87,7 +97,7 @@ def start_flow(steps: list[dict], user) -> dict:
         if s["kind"] == "export":
             out = svc().refresh_export(user, s["uid"])
         else:
-            out = r.start(s["handler"], s["uid"], user.name, s.get("options"))
+            out = r.start(s["handler"], s["uid"], user.name, s.get("options"), part_of=fid)
         rid = out.get("run_id")
         upd(run_id=rid, state=out.get("state") or "RUNNING", message=out.get("message"))
         while rid and view["state"] not in DONE:

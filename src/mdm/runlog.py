@@ -62,6 +62,16 @@ class MemoryLogSink:
                 return
         self.rows.append(dict(row))
 
+    def latest(self, wanted: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
+        """The newest row of each (node_uid, activity)."""
+        out: dict = {}
+        want = set(wanted)
+        for r in sorted(self.rows, key=lambda r: r.get("started_at") or "", reverse=True):   # like read()
+            k = (r.get("node_uid"), r.get("activity"))
+            if k in want and k not in out:
+                out[k] = dict(r)
+        return out
+
     def read(self, node_uid: str | None = None, activity: str | None = None, job_run_id: str | None = None,
              limit: int = 50) -> list[dict]:
         out = [r for r in self.rows if (not node_uid or r.get("node_uid") == node_uid)
@@ -115,6 +125,32 @@ class SqlLogSink:
             except ValueError:
                 r["stats"] = {}
         return rows
+
+    def latest(self, wanted: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
+        """The newest row of each (node_uid, activity), in one statement."""
+        wanted = list(dict.fromkeys((u, a) for u, a in wanted if u and a))
+        if not wanted:
+            return {}
+        nodes = sorted({u for u, _ in wanted})
+        acts = sorted({a for _, a in wanted})
+        params = {**{f"n{i}": u for i, u in enumerate(nodes)}, **{f"a{i}": a for i, a in enumerate(acts)}}
+        sql = (f"SELECT * FROM (SELECT run_id, job_run_id, activity, node_uid, mode, "
+               f"CAST(started_at AS STRING) AS started_at, CAST(finished_at AS STRING) AS finished_at, status, "
+               f"triggered_by, to_json(stats) AS stats, message, row_number() OVER (PARTITION BY node_uid, activity "
+               f"ORDER BY started_at DESC) AS _rn FROM {self.table} "
+               f"WHERE node_uid IN ({', '.join(':n' + str(i) for i in range(len(nodes)))}) "
+               f"AND activity IN ({', '.join(':a' + str(i) for i in range(len(acts)))})) WHERE _rn = 1")
+        rows = self.x.query_fresh(sql, params) if hasattr(self.x, "query_fresh") else self.x.query(sql, params)
+        out = {}
+        for r in rows:
+            r.pop("_rn", None)
+            try:
+                r["stats"] = json.loads(r["stats"]) if isinstance(r.get("stats"), str) else (r.get("stats") or {})
+            except ValueError:
+                r["stats"] = {}
+            if (r["node_uid"], r["activity"]) in set(wanted):
+                out[(r["node_uid"], r["activity"])] = r
+        return out
 
 
 def table_of(nodes_table: str) -> str:

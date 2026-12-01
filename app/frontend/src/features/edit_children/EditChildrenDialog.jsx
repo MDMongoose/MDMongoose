@@ -44,6 +44,7 @@ function validate(col, text) {
 }
 
 export default function ChildrenGrid({ node, onClose, notify }) {
+  const saved = useRef(false)   // something was saved: the screen refreshes when the dialog closes
   const [levels, setLevels] = useState(1)
   const [data, setData] = useState(null)
   const [err, setErr] = useState(null)
@@ -346,11 +347,12 @@ export default function ChildrenGrid({ node, onClose, notify }) {
       }
       notify(`Saved ${res.saved} child node(s) of ${node.name}`)
       setSaving(false)
-      if (andClose) onClose(); else load(levels)
+      saved.current = true
+      if (andClose) onClose(true); else load(levels)
       return true
     } catch (e) { setErr(e.message); setSaving(false); return false }
   }
-  const tryClose = () => (dirty ? setConfirm('close') : onClose())
+  const tryClose = () => (dirty ? setConfirm('close') : onClose(saved.current))
   const tryLevels = (lv) => (dirty ? setConfirm(lv) : setLevels(lv))
 
 
@@ -575,7 +577,7 @@ export default function ChildrenGrid({ node, onClose, notify }) {
             </ul>
             <div className="dfoot"><div className="r">
               <button className="btn" autoFocus onClick={() => setConfirm(null)}>Keep editing</button>
-              <button className="btn dng" onClick={() => { const c = confirm; setConfirm(null); revert(); if (c === 'close') onClose(); else setLevels(c) }}>Discard{confirm === 'close' ? ' & close' : ''}</button>
+              <button className="btn dng" onClick={() => { const c = confirm; setConfirm(null); revert(); if (c === 'close') onClose(saved.current); else setLevels(c) }}>Discard{confirm === 'close' ? ' & close' : ''}</button>
               <button className="btn pri" disabled={invalidCount > 0 || saving} onClick={async () => { const c = confirm; setConfirm(null); const ok = await save(c === 'close'); if (ok && c !== 'close') setLevels(c) }}>Save{confirm === 'close' ? ' & close' : ''}</button>
             </div></div>
           </div>

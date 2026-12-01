@@ -4,5 +4,5 @@ import EditChildrenDialog from './EditChildrenDialog.jsx'
 export default {
   name: 'edit_children',
   actions: ['edit_children'],
-  render: ({ node, ctx }) => <EditChildrenDialog node={node} onClose={() => { ctx.close(); ctx.reload() }} notify={ctx.notify} />,
+  render: ({ node, ctx }) => <EditChildrenDialog node={node} onClose={(saved) => { ctx.close(); if (saved) ctx.refresh() }} notify={ctx.notify} />,
 }

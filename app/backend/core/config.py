@@ -16,12 +16,13 @@ from ..service import MdmService
 LOCAL = os.getenv("MDM_LOCAL") == "1"
 
 
-def _names_from_jobs() -> None:
-    """The bundle target and its catalog, schema and volume names: read from the arguments of the mdm_core
-    job (set from the databricks.yml variables), so app.yaml needs no per-target values."""
+def _settings_from_jobs() -> dict:
+    """The bundle target, its catalog, schema and volume names and its service principal: read from the arguments
+    of the mdm_core job (set from the databricks.yml variables), so app.yaml needs no per-target values.
+    Read with the app's own identity, before it may switch to the named service principal."""
     jid = os.getenv("MDM_CORE_JOB_ID") or os.getenv("MDM_ACTION_JOB_ID")
     if LOCAL or not jid:
-        return
+        return {}
     try:
         from databricks.sdk import WorkspaceClient
         job = WorkspaceClient().jobs.get(int(jid))
@@ -30,11 +31,45 @@ def _names_from_jobs() -> None:
         names.configure(kv.get("--catalog"), kv.get("--core_schema"), kv.get("--staging_schema"),
                         kv.get("--export_schema"), kv.get("--export_volume"))
         names.TARGET = kv.get("--target") or names.TARGET
+        return kv
     except Exception as e:  # noqa: BLE001 - fall back to the environment / defaults
-        print(f"schema names not read from the mdm_core job ({e}); using MDM_* environment variables or defaults")
+        print(f"settings not read from the mdm_core job ({e}); using MDM_* environment variables or defaults")
+        return {}
 
 
-_names_from_jobs()
+def _use_named_service_principal(kv: dict) -> str:
+    """dev / uat / prod (databricks.yml `service_principal`): the app signs in as the service principal the
+    infra team created, with its OAuth secret from the secret scope (`sp_secret_scope` / `sp_secret_key`; the
+    deploy gives the app READ on it). Everything the app does in Databricks is then done as that service
+    principal. Empty (free): the app's own service principal. Returns the service principal used, or ""."""
+    sp = (os.getenv("MDM_SERVICE_PRINCIPAL") or kv.get("--service_principal") or "").strip()
+    if LOCAL or not sp:
+        return ""
+    scope = (os.getenv("MDM_SP_SECRET_SCOPE") or kv.get("--sp_secret_scope") or "").strip()
+    key = (os.getenv("MDM_SP_SECRET_KEY") or kv.get("--sp_secret_key") or "").strip()
+    if not scope or not key:
+        raise RuntimeError(f"service principal {sp} is set for this target, but sp_secret_scope / sp_secret_key "
+                           "are not (databricks.yml)")
+    import base64
+
+    from databricks.sdk import WorkspaceClient
+
+    from mdm import workspace
+    try:   # read with the app's own identity: the deploy gives it READ on the secret
+        secret = base64.b64decode(WorkspaceClient().secrets.get_secret(scope, key).value).decode()
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"the app cannot read the secret {scope}/{key} of service principal {sp}: {e}") from e
+    w = workspace.use_service_principal(sp, secret)
+    try:
+        who = w.current_user.me()
+        print(f"the app acts as service principal {sp} ({who.display_name or who.user_name})")
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"the app cannot sign in as service principal {sp} with the secret {scope}/{key}: {e}") from e
+    return sp
+
+
+_SETTINGS = _settings_from_jobs()
+SERVICE_PRINCIPAL = _use_named_service_principal(_SETTINGS)
 TABLE = os.getenv("MDM_NODES_TABLE", "")  # optional override of <catalog>.<core schema>.mdmnodes
 if not TABLE or TABLE.startswith("__"):
     TABLE = names.nodes_table()
@@ -45,8 +80,8 @@ ADMINS = {x.strip().lower() for x in os.getenv("MDM_ADMINS", "").split(",") if x
 
 
 def _workspace_client():
-    from databricks.sdk import WorkspaceClient
-    return WorkspaceClient()
+    from mdm import workspace
+    return workspace.client()   # the named service principal (dev / uat / prod) or the app's own
 
 
 def build_service() -> MdmService:
@@ -58,11 +93,11 @@ def build_service() -> MdmService:
     wid = os.environ["DATABRICKS_WAREHOUSE_ID"]
     from mdm.sqlrepo import CachingExecutor
     executor = WarehouseExecutor(_workspace_client(), wid)
-    catalog = TABLE.split(".")[0]
-    index = os.getenv("MDM_INDEX_TABLE") or f"{catalog}.{names.EXPORT}.node_index"
+    from mdm.node_index import index_of
+    index = os.getenv("MDM_INDEX_TABLE") or index_of(TABLE)   # <core>.node_index, next to MDMNodes
     secs = float(os.getenv("MDM_CACHE_SECONDS", "10"))
     reads = CachingExecutor(executor, TABLE, (index,), secs, background=True) if secs > 0 else executor
-    repo: NodeRepo = SqlRepo(reads, TABLE, index)
+    repo: NodeRepo = SqlRepo(reads, TABLE, index, background=True)   # saves catch node_index up in the background
     return MdmService(repo, Catalog(repo, background=True), sources=SqlSourceReader(executor))
 
 
@@ -139,14 +174,78 @@ def current_user(headers) -> User:
 
 
 # ----------------------------------------------------------------------------- background runs
+# the run log activity of a job handler (what a dialog's last run is looked up by)
+HANDLER_ACTIVITY = {"job:mdm_export": "export", "job:mdm_match": "match", "job:mdm_match_train": "match_train",
+                    "mdm.golden.refresh": "golden"}
+
+
+def activity_of(handler: str | None) -> str | None:
+    h = handler or ""
+    return "load" if h.startswith("pipeline:") else HANDLER_ACTIVITY.get(h)
+
+
+def _utc(ts) -> str | None:
+    """A start / end time as ISO 8601 UTC ("…Z"): the run log gives "2026-11-30 17:02:11" or ISO with offset."""
+    if not ts:
+        return None
+    from datetime import datetime, timezone
+    s = str(ts).strip().replace(" ", "T")
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return str(ts)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
 class Runner:
-    """Starts job/pipeline actions. On Databricks: Jobs API run_now; locally: in-process thread."""
+    """Starts job/pipeline actions. On Databricks: Jobs API run_now; locally: in-process thread.
+
+    It remembers the runs this app instance started (`started`), so a dialog opened again shows the run it
+    started — also before the job's activity wrote its first row to mdm_log (while the job is queued or starting)."""
+
+    KEEP = 500
 
     def __init__(self, service: MdmService):
         self.service = service
         self.local_runs: dict[str, dict] = {}
+        self.started: list[dict] = []
+        self._lock = threading.Lock()
 
-    def start(self, handler: str, uid: str, user: str, options: dict | None = None) -> dict:
+    def remember(self, run_id: str, nodes, user: str, activity: str | None = None, action_uid: str | None = None,
+                 flow: bool = False, preview: bool = False, part_of: str | None = None) -> dict:
+        from datetime import datetime, timezone
+        rec = {"run_id": str(run_id), "nodes": [n for n in nodes if n], "triggered_by": user, "activity": activity,
+               "action_uid": action_uid, "flow": flow, "preview": preview, "part_of": part_of,
+               "started_at": _utc(datetime.now(timezone.utc).isoformat())}
+        with self._lock:
+            self.started = (self.started + [rec])[-self.KEEP:]
+        return rec
+
+    def latest_started(self, nodes, activities=(), action_uid: str | None = None, flows: bool = False) -> dict | None:
+        """The newest run this instance started on one of `nodes` that matches the action, an activity or a flow."""
+        nodes, acts = set(nodes), set(activities or ())
+        with self._lock:
+            runs = list(self.started)
+        for r in reversed(runs):
+            if not nodes & set(r["nodes"]) or (flows and r.get("part_of")):   # a flow stands for its jobs
+                continue
+            if (action_uid and r["action_uid"] == action_uid) or (r["activity"] and r["activity"] in acts) \
+                    or (flows and r["flow"]):
+                return dict(r)
+        return None
+
+    def start(self, handler: str, uid: str, user: str, options: dict | None = None,
+              action_uid: str | None = None, part_of: str | None = None) -> dict:
+        out = self._start(handler, uid, user, options)
+        from mdm.load_steps import parse_uids
+        nodes = parse_uids(uid) if handler.startswith("pipeline:") else [uid]
+        rec = self.remember(out["run_id"], nodes, user, activity_of(handler), action_uid,
+                            preview=bool((options or {}).get("preview")), part_of=part_of)
+        return {**out, "started_at": rec["started_at"], "triggered_by": user}
+
+    def _start(self, handler: str, uid: str, user: str, options: dict | None = None) -> dict:
         if LOCAL:
             return self._local(handler, uid, user, options or {})
         w = _workspace_client()
@@ -178,7 +277,7 @@ class Runner:
         run = w.jobs.run_now(job_id=job_id, job_parameters=params)
         return {"run_id": str(run.run_id), "state": "QUEUED"}
 
-    def status(self, run_id: str) -> dict:
+    def status(self, run_id: str, with_log: bool = True) -> dict:
         if LOCAL or run_id.startswith(("local-", "flow-")):  # flow-: a chained run of the app (golden_run)
             return self.local_runs.get(run_id, {"state": "UNKNOWN"})
         w = _workspace_client()
@@ -190,7 +289,11 @@ class Runner:
             state = "FAILED"
         out = {"run_id": run_id, "state": state, "message": r.state.state_message if r.state else None,
                "url": r.run_page_url}
-        if state in ("SUCCESS", "FAILED"):  # what the job logged (matching: counts and the entity changes)
+        if r.start_time:
+            out["started_at"] = _utc(time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(r.start_time / 1000)))
+        if r.end_time:
+            out["finished_at"] = _utc(time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(r.end_time / 1000)))
+        if with_log and state in ("SUCCESS", "FAILED"):  # what the job logged (matching: counts and the entity changes)
             from mdm import runlog
             try:
                 out["log"] = runlog.sink_for(self.service.repo).read(job_run_id=run_id, limit=20)

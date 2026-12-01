@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../../components/icons.jsx'
+import { useDialogData } from '../../core/dialogData.js'
 import { Dialog, Field } from '../../components/Dialogs.jsx'
 import { exportApi } from './api.js'
 import { Select } from '../../components/Select.jsx'
 import { HELP } from '../../core/docs.js'
 
-// Export: a branch as CSV or Excel, flattened into one row per node, with a live preview.
+// Download: a branch as CSV or Excel, flattened into one row per node, with a live preview (the Self action
+// Download — not the Export nodes, which keep materialized views, views and files up to date).
 const LEVEL_BG = ['#FFFFFF', '#F5FBFA', '#FBF8FE', '#F7F9FE']
 
 function Mini({ cells }) {
@@ -14,6 +16,14 @@ function Mini({ cells }) {
   return <span style={{ display: 'inline-flex', gap: 3, marginLeft: 8 }} aria-hidden="true">{cells.map(([t, k], i) =>
     <span key={i} style={{ ...st[k], fontSize: 10, width: 18, height: 16, borderRadius: 3, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{t}</span>)}</span>
 }
+
+// The preview depends on these options only (not on the file name, delimiter, …); its cache key and the
+// options the dialog opens with (also used to preload it on hover)
+const previewOpts = (o) => ({ format: o.format, depth: o.depth, balanced: o.balanced, with_props: o.with_props,
+  with_uid: o.with_uid, mark_balanced: o.mark_balanced })
+export const exportKey = (uid, o) => `dlg:export:${uid}:${JSON.stringify(previewOpts(o))}`
+export const exportDefaults = (node) => ({ format: 'xlsx', depth: Math.min(2, Math.max(1, node.child_count ? 2 : 0)),
+  balanced: false, with_props: true, with_uid: true, mark_balanced: false })
 
 export default function ExportDialog({ node, onClose }) {
   const today = new Date().toISOString().slice(0, 10)
@@ -28,20 +38,23 @@ export default function ExportDialog({ node, onClose }) {
   const [encoding, setEncoding] = useState('utf8bom')
   const [sheets, setSheets] = useState('one')
   const [header, setHeader] = useState('styled')
-  const [pv, setPv] = useState(null)
-  const [err, setErr] = useState(null)
   const opts = { format: fmt, depth, balanced: bal, with_props: withProps, with_uid: withUid, mark_balanced: mark, file_name: fileName, delimiter, encoding, sheets, header }
-  useEffect(() => {
-    const t = setTimeout(() => exportApi.exportPreview(node.uid, opts).then((x) => { setPv(x); setErr(null) }).catch((e) => setErr(e.message)), 150)
-    return () => clearTimeout(t)
-  }, [fmt, depth, bal, withProps, withUid, mark])
+  // the options show at once; the preview follows (the last one stays while a new one is built)
+  const want = exportKey(node.uid, opts)
+  const [key, setKey] = useState(want)
+  useEffect(() => { const t = setTimeout(() => setKey(want), 150); return () => clearTimeout(t) }, [want])
+  const [got, err] = useDialogData(key, () => exportApi.exportPreview(node.uid, previewOpts(opts)))
+  const last = useRef(null)
+  if (got) last.current = got
+  const pv = got || last.current
+  const building = !got && !err
   const maxDepth = pv?.max_depth ?? 5
   const summary = pv ? `${pv.total_rows} row(s) · ${pv.levels} level(s) · ${pv.columns.length} column(s)${pv.clones ? ` · ${pv.clones} cloned` : ''}${pv.total_rows > pv.rows.length ? ` · showing ${pv.rows.length}` : ''}` : ''
   return (
-    <Dialog title="Export" help={HELP.export} size="md" labelledBy="exT" onClose={onClose} busy={!pv && !err}
+    <Dialog title="Download" help={HELP.export} size="md" labelledBy="exT" onClose={onClose}
       sub={<>Node <strong style={{ color: 'var(--ink)' }}>{node.path.map((p) => p.name).slice(1).join(' / ') || node.name}</strong> <span className="mono">{node.uid}</span> · action of NodeType <strong style={{ color: 'var(--ink)' }}>Node</strong></>}
       footer={<>
-        <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>Runs with your permission: only nodes you can Read are exported.</span>
+        <span style={{ fontSize: 12, color: 'var(--ink-3)' }}>Runs with your permission: only nodes you can Read are downloaded.</span>
         <div className="r"><button className="btn" onClick={onClose}>Cancel</button>
           <a className="btn pri" href={exportApi.exportUrl(node.uid, opts)} download onClick={() => setTimeout(onClose, 400)}><Icon name="download" size={14} />Download {fmt}</a></div>
       </>}>
@@ -97,6 +110,7 @@ export default function ExportDialog({ node, onClose }) {
         <div className="stack">
           <div className="row" style={{ justifyContent: 'space-between' }}><h2 className="sec">Preview</h2><span style={{ fontSize: 12, color: 'var(--ink-2)' }}>{summary}</span></div>
           {err && <div className="error">{err}</div>}
+          {building && <div className="faint" role="status" style={{ fontSize: 12 }}><span className="spin sm" aria-hidden="true" /> {pv ? 'Updating the preview…' : 'Building the preview…'}</div>}
           {pv && (
             <div className="box" style={{ maxHeight: 300 }}>
               <table style={{ borderCollapse: 'collapse', minWidth: '100%' }}>

@@ -12,7 +12,7 @@ Each node gets "Last Run" (time, rows / columns, or the error) so the app shows 
 
 import json
 
-from _common import log_sink, repo_for, setup
+from _common import catch_up_index, log_sink, repo_for, setup
 
 args, spark = setup("uid", "user", "export_pipeline_id", uid="all", user="mdm_export", export_pipeline_id="")
 from mdm.export_refresh import parse_uids, refresh_files, refresh_views  # noqa: E402
@@ -20,6 +20,7 @@ from mdm.export_refresh import parse_uids, refresh_files, refresh_views  # noqa:
 repo = repo_for(spark, args.catalog)
 results, failed = refresh_files(repo, args.catalog, parse_uids(args.uid), args.user, args.job_run_id, log_sink(repo))
 print(json.dumps(results, indent=1))
+catch_up_index(spark, args.catalog)   # Last Run on the Export nodes
 # then the materialized views, in this same task: an update of the export pipeline that waits behind a running one
 state = refresh_views(args.export_pipeline_id)
 if state not in (None, "COMPLETED"):

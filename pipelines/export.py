@@ -1,7 +1,6 @@
 """Export pipeline: MDMNodes -> consumer-facing materialized views + history.
 
   nodes            MV, live nodes (incremental refresh: row tracking + CDF on MDMNodes)
-  node_index       MV, uid → path_key / name, clustered by uid: the app's lookup and search index
   node_edges       MV, ancestor/descendant pairs from the path array (no recursion)
   node_history     streaming table, SCD2 history of every node from MDMNodes' change feed
   <Object Name>    MV per Export node with Export Type = Materialized view (Model / Exports):
@@ -10,6 +9,8 @@
                    incrementally (row tracking is on for MDMNodes; see the event log's
                    planning_information to check how each refresh ran).
 Views and CSV / Excel exports are written by jobs/run_exports.py, before this pipeline runs.
+The app's search index is not here: node_index is a table in the core schema that the app and the jobs keep
+up to date themselves (mdm.node_index).
 """
 
 import sys
@@ -25,13 +26,6 @@ sys.path.insert(0, spark.conf.get("mdm.src_path"))  # noqa: F821
 def nodes():
     return (spark.read.table(NODES_TABLE).where("NOT is_deleted")  # noqa: F821
             .drop("is_deleted", "record_hash"))
-
-
-@dp.materialized_view(name="node_index", cluster_by=["uid"],
-                      comment="uid → path_key / name lookup for the app (clustered by uid); MDMNodes stays the source of truth")
-def node_index():
-    return (spark.read.table(NODES_TABLE).where("NOT is_deleted")  # noqa: F821
-            .select("uid", "uid_num", "name", "path_key", "parent_uid", "depth", "origin", "types"))
 
 
 @dp.materialized_view(name="node_edges", comment="Every ancestor -> descendant pair with its distance")

@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mdm.hierarchy import RuleError
 from mdm.repo import ConflictError
-from mdm.sqlrepo import STATS
+from mdm.sqlrepo import FRESH, STATS, Cancelled
 
 from .. import features
 from .routes import router as core_router
@@ -23,7 +23,7 @@ from .service import Forbidden, NotFound
 DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 SLOW_MS = float(os.getenv("MDM_SLOW_MS", "1500"))
 log = logging.getLogger("mdm.timing")
-ERRORS = {RuleError: 400, Forbidden: 403, NotFound: 404, ConflictError: 409}
+ERRORS = {RuleError: 400, Forbidden: 403, NotFound: 404, ConflictError: 409, Cancelled: 499}
 
 
 def create_app() -> FastAPI:
@@ -39,11 +39,13 @@ def create_app() -> FastAPI:
             return await call_next(request)
         stats: list = []
         token = STATS.set(stats)
+        fresh = FRESH.set(request.headers.get("x-mdm-fresh") == "1")   # Refresh: read the database, not the cache
         t = time.perf_counter()
         try:
             response = await call_next(request)
         finally:
             STATS.reset(token)
+            FRESH.reset(fresh)
         total = (time.perf_counter() - t) * 1000
         sql = sum(ms for _, ms in stats)
         response.headers["Server-Timing"] = (f'total;dur={total:.0f}, sql;dur={sql:.0f};desc="{len(stats)} statements"')
@@ -52,6 +54,8 @@ def create_app() -> FastAPI:
             log.warning("slow %s %s: %.0f ms, %d statements (%.0f ms SQL); slowest: %s", request.method,
                         request.url.path, total, len(stats), sql, " | ".join(f"{ms:.0f} ms {q}" for q, ms in top))
         return response
+    from .background import BackgroundGuard
+    app.add_middleware(BackgroundGuard)   # preloads on hover: at most 2 at a time, cancelled when the user moves on
     for exc, status in ERRORS.items():
         app.add_exception_handler(exc, lambda _r, e, status=status: JSONResponse({"error": str(e)}, status_code=status))
     app.include_router(core_router)

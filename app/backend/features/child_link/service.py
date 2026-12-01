@@ -31,7 +31,7 @@ class ChildLinkService:
         if position == "first":
             first = self.repo.children(parent, limit=1)
             node["sort_order"] = ((first[0].get("sort_order") or 1.0) - 1.0) if first else None
-        self.repo.upsert([node], user.name)
+        self._save_from_dialog([node], user)
         return {"uid": node["uid"], "target": linked["uid"]}
 
     def remove_child_link(self, user: User, parent_uid: str, link_uid: str) -> dict:

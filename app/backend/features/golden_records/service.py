@@ -11,5 +11,5 @@ class GoldenRecordsService:
         from mdm import golden
         node = self._node(uid)
         self._need(user, chain_of(self.repo, node), READER)
-        return golden.public(golden.plan(self.repo, self.catalog, uid, threshold, retire))
+        return golden.public(golden.plan(self.repo, self.catalog, uid, threshold, retire, fresh_catalog=False))
 

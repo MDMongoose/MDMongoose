@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../../core/api.js'
+import { load } from '../../core/cache.js'
 import { Tile } from '../../components/icons.jsx'
 import { Dialog, Field, useBusy } from '../../components/Dialogs.jsx'
 import { childLinkApi } from './api.js'
@@ -7,18 +8,24 @@ import { Select } from '../../components/Select.jsx'
 import { HELP } from '../../core/docs.js'
 
 // Add Child Link: pick a node to show under this one, with a link type and position.
-export default function LinkDialog({ node, onClose, onDone }) {
+// The link types hardly ever change: loaded once, from the cache afterwards (and preloaded on hover).
+export const LINK_TYPES_KEY = 'dlg:linktypes'
+export const loadLinkTypes = () => load(LINK_TYPES_KEY, () => api.options('Enum(LinkTypes)'))
+
+// onSave(target, linkType, position, label, state): saved in the background; the dialog opens again with
+// `state` if it fails
+export default function LinkDialog({ node, onClose, onSave, initial }) {
   const [types, setTypes] = useState([])
-  const [lt, setLt] = useState('')
-  const [pos, setPos] = useState('last')
-  const [q, setQ] = useState('')
-  const [kind, setKind] = useState('')
+  const [lt, setLt] = useState(initial?.lt || '')
+  const [pos, setPos] = useState(initial?.pos || 'last')
+  const [q, setQ] = useState(initial?.q || '')
+  const [kind, setKind] = useState(initial?.kind || '')
   const [hits, setHits] = useState([])
-  const [sel, setSel] = useState(null)
+  const [sel, setSel] = useState(initial?.sel || null)
   const [links, setLinks] = useState(node.child_links || [])
   const [busy, err, run] = useBusy()
   const t = useRef()
-  useEffect(() => { api.options('Enum(LinkTypes)').then((o) => { setTypes(o); setLt(o[0]?.uid || '') }).catch(() => {}) }, [])
+  useEffect(() => { loadLinkTypes().then((o) => { setTypes(o); setLt((x) => x || o[0]?.uid || '') }).catch(() => {}) }, [])
   useEffect(() => {
     clearTimeout(t.current)
     if (q.trim().length < 2) { setHits([]); return }
@@ -30,7 +37,7 @@ export default function LinkDialog({ node, onClose, onDone }) {
     <Dialog title="Add Child Link" help={HELP.child_link} onClose={onClose} labelledBy="lnt" busy={busy} busyLabel="Saving…"
       sub={<>Parent <strong style={{ color: 'var(--ink)' }}>{node.name}</strong> <span className="mono">{node.uid}</span>. The linked node keeps its real parent and also appears as a child here.</>}
       footer={<div className="r"><button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn pri" disabled={!sel || busy} onClick={() => run(async () => { await childLinkApi.link(node.uid, sel.uid, lt || null, pos); onDone(`${sel.name} is linked under ${node.name}${ltName ? ` as ${ltName}` : ''}`) })}>Add child link</button></div>}>
+        <button className="btn pri" disabled={!sel || busy} onClick={() => onSave(sel, lt || null, pos, ltName, { lt, pos, q, kind, sel })}>Add child link</button></div>}>
       <div className="dbody">
         <div className="grid2">
           <Field label="LinkType" ptag="Enum(LinkTypes)" htmlFor="lt">

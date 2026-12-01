@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from '../../components/icons.jsx'
-import { Dialog, useBusy } from '../../components/Dialogs.jsx'
+import { Dialog, RUN_DONE, RunStatus, useBusy, when } from '../../components/Dialogs.jsx'
 import { Steps } from '../../components/Steps.jsx'
 import { api } from '../../core/api.js'
 import { goldenRecordsApi } from '../golden_records/api.js'
@@ -8,6 +8,7 @@ import { goldenSetupApi } from '../golden_setup/api.js'
 import { matchingApi } from '../matching/api.js'
 import { fmt, short } from '../matching/shared.jsx'
 import { goldenRunApi } from './api.js'
+import { useDialogData } from '../../core/dialogData.js'
 import RunResult from './RunResult.jsx'
 import { Select } from '../../components/Select.jsx'
 import { HELP } from '../../core/docs.js'
@@ -22,8 +23,13 @@ const ACT = { Create: 'b-green', Update: 'b-orange', Unchanged: 'b-grey', Retire
 const DONE = ['SUCCESS', 'FAILED', 'CANCELED']
 const START = { run_matching: 2 }
 
+export const goldenRunKey = (uid) => `dlg:golden-run:${uid}`
+
 export default function GoldenRunDialog({ node, ui, ctx }) {
-  const [v, setV] = useState(null)
+  // the steps, tables and rules first (preloaded on hover); the pairs, the match log and the survivorship plan
+  // follow — the last two only when their step is opened
+  const [v, vErr, reloadView] = useDialogData(goldenRunKey(node.uid), () => goldenRunApi.view(node.uid))
+  const [pairs, setPairs] = useState(null)
   const [step, setStep] = useState(null)
   const [mode, setMode] = useState('incremental')
   const [preview, setPreview] = useState(true)
@@ -34,32 +40,53 @@ export default function GoldenRunDialog({ node, ui, ctx }) {
   const [exp, setExp] = useState({})
   const [lastLog, setLastLog] = useState(null)
   const [flow, setFlow] = useState(null)
+  const [last, setLast] = useState(null)   // the last job run on these nodes that was not a run of this dialog
   const [ran, setRan] = useState({})
   const [pickMaster, setPickMaster] = useState('')
   const [busy, err, run, setErr] = useBusy()
   const timer = useRef()
-  const load = () => goldenRunApi.view(node.uid).then((x) => {
-    setV(x)
-    setStep((s) => s || START[ui] || (x.opened_from === 'survivorship' ? 4 : 1))
-  }).catch((e) => setErr(e.message))
-  useEffect(() => { load() }, [node.uid])  // eslint-disable-line react-hooks/exhaustive-deps
+  const load = () => reloadView()
+  useEffect(() => { if (v) setStep((s) => s || START[ui] || (v.opened_from === 'survivorship' ? 4 : 1)) }, [v])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (vErr) setErr(vErr) }, [vErr])  // eslint-disable-line react-hooks/exhaustive-deps
   const master = v?.master
   const finished = flow && DONE.includes(flow.state)
-  useEffect(() => {
-    if (!master) return
-    matchingApi.matchLog(master.uid, 6).then(setLastLog).catch(() => setLastLog([]))
+  useEffect(() => {   // the pairs waiting for stewards: counted after the dialog opened
+    if (!master || !v.match) return
+    goldenRunApi.pairs(node.uid).then(setPairs).catch(() => setPairs({ open: [], open_count: null, decided_count: null }))
   }, [master?.uid, finished])  // eslint-disable-line react-hooks/exhaustive-deps
+  const seen = useRef({})   // the steps opened so far: their extra data is loaded once they are
+  if (step) seen.current[step] = true
   useEffect(() => {
-    if (!master || !v.survivorship) return
+    if (!master || !seen.current[2]) return
+    matchingApi.matchLog(master.uid, 6).then(setLastLog).catch(() => setLastLog([]))
+  }, [master?.uid, finished, step === 2])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!master || !v.survivorship || !seen.current[4]) return
     const t = setTimeout(() => goldenRecordsApi.goldenPlan(master.uid, undefined, retire).then((p) => {
       setPlan(p); setExp((e) => (Object.keys(e).length ? e : { [p.groups[0]?.name]: true }))
     }).catch((e) => setPlan({ error: e.message })), 200)
     return () => clearTimeout(t)
-  }, [master?.uid, retire, finished])  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [master?.uid, retire, finished, step === 4])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {   // opened again: the last run that affects these nodes, running or finished
+    if (!master) return
+    let live = true
+    api.lastRun({ nodes: [node.uid, master.uid, v.match?.uid, v.survivorship?.uid], activities: ['match', 'golden'], flows: true })
+      .then((r) => {
+        if (!live || !r.run) return
+        if (r.run.flow && r.run.steps) setFlow((f) => f || r.run)
+        else setLast(r.run)
+      }).catch(() => {})
+    return () => { live = false }
+  }, [master?.uid])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {   // follow that run while it runs
+    if (!last || RUN_DONE.includes(last.state)) return
+    const t = setTimeout(() => api.run(last.run_id).then((st) => setLast((p) => ({ ...p, ...st, started_at: p.started_at || st.started_at }))).catch(() => {}), 2500)
+    return () => clearTimeout(t)
+  }, [last])
   useEffect(() => {
     if (!flow || finished) return
     timer.current = setTimeout(() => api.run(flow.run_id).then((f) => {
-      setFlow({ ...f, preview: flow.preview })
+      setFlow((prev) => ({ ...prev, ...f, preview: flow.preview, started_at: prev?.started_at || f.started_at }))
       if (DONE.includes(f.state)) {
         load()
         if (!flow.preview) setRan((r) => ({ ...r, ...Object.fromEntries(f.steps.filter((s) => s.state === 'SUCCESS').map((s) => [LAST[s.key], true])) }))
@@ -75,10 +102,12 @@ export default function GoldenRunDialog({ node, ui, ctx }) {
   const start = (which) => run(async () => {
     const tables = (v.tables || []).filter((t) => t.can_load && !skip[t.uid]).map((t) => t.uid)
     const f = await goldenRunApi.run(master.uid, { ...which, preview, mode, retire, scope, tables })
-    setFlow({ ...f, preview })
+    setFlow({ ...f, preview, mine: true })
+    setLast(null)
   })
-  const close = () => { ctx.close(); ctx.reload() }
-  const assign = () => run(async () => { await goldenSetupApi.assign(node.uid, pickMaster); await load(); ctx.reload() })
+  // refresh after closing only when something ran here or finished while the dialog was open
+  const close = () => { ctx.close(); if (flow && !flow.preview && (flow.mine || Object.keys(ran).length)) ctx.refresh() }
+  const assign = () => run(async () => { await goldenSetupApi.assign(node.uid, pickMaster); await load(); ctx.refresh() })
 
   const m = v.match, s = v.survivorship
   const counts = plan && !plan.error ? Object.entries(plan.counts).map(([k, n]) => `${n} ${k.toLowerCase()}`).join(' · ') : ''
@@ -86,8 +115,8 @@ export default function GoldenRunDialog({ node, ui, ctx }) {
   const VAL = assigned ? [
     [`${v.tables.length} source tables`, `${records.toLocaleString('en')} records`],
     [m ? (mode === 'full' ? 'full re-match' : 'incremental') : 'no Match Rule', m?.needs_full ? 'rule changed — run a full re-match' : m?.method || ''],
-    [m ? `${m.open_count} pairs open` : '—', 'stewards decide'],
-    [s ? (counts || '…') : 'no Survivorship Rule', s?.name || ''],
+    [m ? (pairs ? `${pairs.open_count ?? '?'} pairs open` : 'counting…') : '—', 'stewards decide'],
+    [s ? (counts || (seen.current[4] ? '…' : `${s.rules} property rule${s.rules === 1 ? '' : 's'}`)) : 'no Survivorship Rule', s?.name || ''],
     [`${v.exports.length} export node${v.exports.length === 1 ? '' : 's'}`, 'refreshed after a change'],
   ] : []
   const tiles = NAMES.map((t, i) => {
@@ -95,7 +124,7 @@ export default function GoldenRunDialog({ node, ui, ctx }) {
     if (!assigned) return { title: t, value: 'not set', sub: 'no Master Data node', state: n === step ? 'red cur' : 'red' }
     const done = !!ran[n]
     return { title: t, value: done ? 'done · just now' : VAL[i][0], sub: VAL[i][1],
-      state: n === step ? 'cur' : done ? 'done' : n === 3 && m?.open_count ? 'warn' : '' }
+      state: n === step ? 'cur' : done ? 'done' : n === 3 && pairs?.open_count ? 'warn' : '' }
   })
   const verb = preview ? 'Preview' : 'Run'
   const stepName = NAMES[step - 1]
@@ -128,6 +157,7 @@ export default function GoldenRunDialog({ node, ui, ctx }) {
           <button className="btn" onClick={() => ctx.open(v.opened_from === 'match' ? 'edit_match_rule' : 'edit_rule', { node })}>Golden record setup</button>
         </div>}
         {flow && <FlowStatus flow={flow} />}
+        {!flow && last && <RunStatus run={last} label={last.activity === 'golden' ? 'Survivorship' : last.activity === 'match' ? (last.preview ? 'Match preview' : 'Match') : 'Run'} />}
 
         {step === 1 && <>
           <p className="gs-help">The source tables of this Master Data node. Loading runs the <span className="mono">mdm_load</span> pipeline for each ticked table and merges changed records by record hash.</p>
@@ -163,15 +193,16 @@ export default function GoldenRunDialog({ node, ui, ctx }) {
 
         {step === 3 && (!assigned || !m ? <div className="gs-red">No pairs to review.</div> : <>
           <div className="gs-banner">
-            <span><strong>{m.open_count} pair{m.open_count === 1 ? '' : 's'}</strong> scored between review {fmt(m.review)} and link {fmt(m.link)} wait for a steward. Until decided they stay in separate entities; decisions take effect in the next Match.</span>
+            <span><strong>{pairs ? `${pairs.open_count ?? '?'} pair${pairs.open_count === 1 ? '' : 's'}` : 'Counting the pairs…'}</strong> scored between review {fmt(m.review)} and link {fmt(m.link)} wait for a steward. Until decided they stay in separate entities; decisions take effect in the next Match.</span>
             <button className="btn" disabled={!v.can.review} onClick={() => ctx.open('review_matches', { node: { uid: master.uid, name: master.name } })}>Open review queue</button>
           </div>
           <div className="box"><table className="pv gs-table">
             <thead><tr><th>Record A</th><th>Record B</th><th>Score</th><th>Rule</th><th>Waiting since</th></tr></thead>
-            <tbody>{m.open.map((p) => <tr key={p.uid}><td>{p.a.label}<div className="faint" style={{ fontSize: 11 }}>{p.a.name}</div></td><td>{p.b.label}<div className="faint" style={{ fontSize: 11 }}>{p.b.name}</div></td>
+            <tbody>{(pairs?.open || []).map((p) => <tr key={p.uid}><td>{p.a.label}<div className="faint" style={{ fontSize: 11 }}>{p.a.name}</div></td><td>{p.b.label}<div className="faint" style={{ fontSize: 11 }}>{p.b.name}</div></td>
               <td className="mono">{fmt(p.score)}</td><td style={{ color: 'var(--ink-2)' }}>{p.reason || '—'}</td><td className="mono">{short(p.modified_at)}</td></tr>)}
-              {!m.open.length && <tr><td colSpan={5} className="faint">Nothing waits for a steward.</td></tr>}</tbody></table></div>
-          <div className="mr-hint">Review is the stewards' step: the run does not wait for it. Survivorship builds golden records from the entities as they are now. {m.decided_count} decided pair(s) so far.</div>
+              {!pairs && <tr><td colSpan={5} className="faint"><span className="spin sm" aria-hidden="true" /> loading the pairs…</td></tr>}
+              {pairs && !pairs.open.length && <tr><td colSpan={5} className="faint">Nothing waits for a steward.</td></tr>}</tbody></table></div>
+          <div className="mr-hint">Review is the stewards' step: the run does not wait for it. Survivorship builds golden records from the entities as they are now. {pairs?.decided_count ?? '…'} decided pair(s) so far.</div>
         </>)}
 
         {step === 4 && <>
@@ -206,6 +237,7 @@ function FlowStatus({ flow }) {
     <div className={`runbar ${ok ? 'ok' : fail ? 'fail' : ''}`} style={{ flexWrap: 'wrap' }}>
       {!ok && !fail && <span className="spin" />}
       <strong>{flow.preview ? 'Preview' : 'Run'} · {flow.state}</strong>
+      {flow.started_at && <span style={{ fontSize: 12 }}>started {when(flow.started_at)}{flow.triggered_by ? ` by ${flow.triggered_by}` : ''}</span>}
       <span className="row" style={{ gap: 6, flex: 1 }}>{flow.steps.map((x, i) => (
         <span key={i} className={`badge ${x.state === 'SUCCESS' ? 'b-green' : x.state === 'FAILED' ? 'b-red' : x.state === 'RUNNING' ? 'b-blue' : 'b-grey'}`} title={x.message || ''}>
           {x.label} · {x.state.toLowerCase()}</span>))}</span>

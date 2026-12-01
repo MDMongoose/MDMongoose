@@ -83,7 +83,7 @@ def pair(spark):
         "path_key STRING, kind STRING"))
     (df.selectExpr("*", "parse_json(p) AS properties", "CAST(NULL AS TIMESTAMP) AS modified_at").drop("p")
        .createOrReplaceTempView("mdmnodes"))
-    df.select("uid", "path_key").createOrReplaceTempView("node_index")
+    df.selectExpr("uid", "path_key", "false AS is_deleted").createOrReplaceTempView("node_index")
     x = Counting(spark)
     repo = SqlRepo(x, "mdmnodes", "node_index")
     sql = MdmService(repo, Catalog(repo))

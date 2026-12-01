@@ -46,6 +46,18 @@ class SqlSourceReader:
         cols = list(rows[0].keys()) if rows else self._columns(parts)
         return cols, rows
 
+    def sample_mapped(self, full_name: str, exprs: list[str], limit: int = 10) -> tuple[list[str], list[dict], list[list]]:
+        """sample() plus the value of every mapping expression, computed by the SQL warehouse on the same rows."""
+        parts = full_name.split(".")
+        if len(parts) != 3:
+            raise ValueError("table must be catalog.schema.table")
+        extra = "".join(f", CAST(({e}) AS STRING) AS `__mdm_m{i}`" for i, e in enumerate(exprs))
+        rows = self.x.query(f"SELECT *{extra} FROM {'.'.join(_q(p) for p in parts)} LIMIT {int(limit)}")
+        keys = [f"__mdm_m{i}" for i in range(len(exprs))]
+        data = [{k: v for k, v in r.items() if k not in keys} for r in rows]
+        cols = list(data[0].keys()) if data else self._columns(parts)
+        return cols, data, [[r.get(k) for k in keys] for r in rows]
+
     def has_cdf(self, full_name: str) -> bool:
         """True when the table has delta.enableChangeDataFeed = true."""
         parts = full_name.split(".")
@@ -59,6 +71,26 @@ class SqlSourceReader:
             if str(r.get("key")) == "delta.enableChangeDataFeed":
                 return str(r.get("value")).lower() == "true"
         return False
+
+    def columns(self, full_name: str) -> list[str]:
+        """The table's columns from its definition (no rows are read)."""
+        parts = full_name.split(".")
+        if len(parts) != 3:
+            raise ValueError("table must be catalog.schema.table")
+        return self._columns(parts)
+
+    def column_types(self, full_name: str) -> list[dict]:
+        """The table's columns with their types ([{name, type}]), from its definition (no rows are read)."""
+        parts = full_name.split(".")
+        if len(parts) != 3:
+            raise ValueError("table must be catalog.schema.table")
+        out = []
+        for r in self.x.query(f"DESCRIBE TABLE {'.'.join(_q(p) for p in parts)}"):
+            name = str(r.get("col_name") or "").strip()
+            if not name or name.startswith("#"):
+                break   # partition / clustering information follows: the columns again
+            out.append({"name": name, "type": str(r.get("data_type") or "")})
+        return out
 
     def _columns(self, parts) -> list[str]:
         rows = self.x.query(f"DESCRIBE TABLE {'.'.join(_q(p) for p in parts)}")
@@ -84,6 +116,19 @@ class DemoSourceReader:
 
     def has_cdf(self, full_name):
         return full_name.split(".")[-1] in self.data
+
+    def columns(self, full_name):
+        spec = self.data.get(full_name.split(".")[-1])
+        if not spec:
+            raise ValueError(f"{full_name} not found")
+        return list(spec["columns"])
+
+    def column_types(self, full_name):
+        spec = self.data.get(full_name.split(".")[-1])
+        if not spec:
+            raise ValueError(f"{full_name} not found")
+        types = spec.get("types") or {}
+        return [{"name": c, "type": types.get(c, "string")} for c in spec["columns"]]
 
     def sample(self, full_name, limit=10):
         spec = self.data.get(full_name.split(".")[-1])

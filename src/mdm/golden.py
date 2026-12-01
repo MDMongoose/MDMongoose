@@ -166,10 +166,11 @@ class RuleContext:
     """Everything a survivorship rule needs, loaded once: golden type, sources, records."""
 
     def __init__(self, repo: NodeRepo, catalog: Catalog, rule_uid: str, overrides: dict | None = None,
-                 load_records: bool = True):
+                 load_records: bool = True, fresh_catalog: bool = True):
         """load_records=False: everything but the records (Distributed processing reads them with Spark and
-        hands each worker its entities through use_records)."""
-        self.repo, self.cat = repo, catalog.refresh(force=True)
+        hands each worker its entities through use_records). fresh_catalog=False: use the catalog as it is (the
+        app keeps its own up to date) instead of reloading the NodeTypes and Enums first."""
+        self.repo, self.cat = repo, catalog.refresh(force=fresh_catalog)
         rule = repo.get(rule_uid)
         if not rule or K.NT_SURVIVORSHIP_RULE not in rule["types"]:
             raise RuleError(f"{rule_uid} is not a Survivorship Rule")
@@ -403,7 +404,7 @@ def _fmt(v):
 
 
 def plan(repo: NodeRepo, catalog: Catalog, master_uid: str, threshold: float | None = None, retire: bool = True,
-         overrides: dict | None = None) -> dict:
+         overrides: dict | None = None, fresh_catalog: bool = True) -> dict:
     """Dry run of Refresh Golden Records. Returns the UI plan plus the nodes to write."""
     master = repo.get(master_uid)
     if not master:
@@ -411,7 +412,7 @@ def plan(repo: NodeRepo, catalog: Catalog, master_uid: str, threshold: float | N
     rule_uid = (master["properties"] or {}).get("Survivorship Rule")
     if not rule_uid:
         raise RuleError("the Master Data node has no Survivorship Rule")
-    ctx = RuleContext(repo, catalog, rule_uid, overrides)
+    ctx = RuleContext(repo, catalog, rule_uid, overrides, fresh_catalog=fresh_catalog)
     if not ctx.cfgs:
         raise RuleError("the rule has no Property Rules for the Golden Record Type's properties")
     cat = ctx.cat
@@ -615,9 +616,9 @@ def public(p: dict) -> dict:
 
 # --------------------------------------------------------------------------- rule editor support
 def preview(repo: NodeRepo, catalog: Catalog, rule_uid: str, prop: str, overrides: dict | None = None,
-            record_uid: str | None = None) -> dict:
+            record_uid: str | None = None, fresh_catalog: bool = True) -> dict:
     """Candidates and winner of one property for one matched cluster (largest one by default)."""
-    ctx = RuleContext(repo, catalog, rule_uid, overrides)
+    ctx = RuleContext(repo, catalog, rule_uid, overrides, fresh_catalog=fresh_catalog)
     cfg = ctx.cfgs.get(prop)
     if not cfg:
         raise RuleError(f"no Property Rule for {prop}")
@@ -649,9 +650,10 @@ def _golden_for(repo, ctx, members):
     return None
 
 
-def simulate(repo: NodeRepo, catalog: Catalog, rule_uid: str, overrides: dict | None = None, limit: int = 100) -> dict:
+def simulate(repo: NodeRepo, catalog: Catalog, rule_uid: str, overrides: dict | None = None, limit: int = 100,
+             fresh_catalog: bool = True) -> dict:
     """Run every Property Rule over (up to) `limit` source records; summary per property."""
-    ctx = RuleContext(repo, catalog, rule_uid, overrides)
+    ctx = RuleContext(repo, catalog, rule_uid, overrides, fresh_catalog=fresh_catalog)
     ctx.records = ctx.records[:limit]
     clusters = ctx.match()
     out = []

@@ -60,8 +60,8 @@ def refresh_files(repo, catalog_name: str, uids: list[str] | None, user: str, jo
                 if not root:
                     raise ValueError("the Root Node does not exist")
                 name, data, _ = export.run(repo, cat, root, opt=exports.options(spec))
-                from databricks.sdk import WorkspaceClient
-                WorkspaceClient().files.upload(where, io.BytesIO(data), overwrite=True)
+                from mdm import workspace
+                workspace.client().files.upload(where, io.BytesIO(data), overwrite=True)
                 groups, cols, rows = export.build(repo, cat, root, exports.options(spec))
                 status = f"{now_iso()} · {len(rows)} rows written · {len(data):,} bytes"
         except Exception as e:  # noqa: BLE001 - report per node, keep going

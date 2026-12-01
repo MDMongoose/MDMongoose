@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../../components/icons.jsx'
 import { Dialog, useBusy, useRun } from '../../components/Dialogs.jsx'
 import { Steps } from '../../components/Steps.jsx'
 import { matchingApi } from '../matching/api.js'
 import { survivorshipApi } from '../survivorship/api.js'
 import { goldenSetupApi } from './api.js'
+import { useDialogData } from '../../core/dialogData.js'
 import { Blocking, CMP_HELP, Cleaning, FuzzyRules, SplinkModel, TestPair, usesField } from './parts.jsx'
 import SurvivorshipStep from './SurvivorshipStep.jsx'
 import { Select } from '../../components/Select.jsx'
@@ -63,6 +64,7 @@ function build(d) {
 }
 
 const START = { edit_match_rule: 2, train_matching: 4 }
+export const goldenSetupKey = (uid) => `dlg:golden-setup:${uid}`
 // Processing of the golden records run (the Master Data node's Processing). Splink always runs on One Machine.
 const PROCESSING = [['one_machine', 'One Machine', 'All records on one machine. Faster on small and medium tables; runs out of memory on very large ones.'],
   ['distributed', 'Distributed', 'The work is spread over a Spark cluster. Handles any size; takes a little longer to start on small tables.']]
@@ -76,13 +78,20 @@ export default function GoldenSetupDialog({ node, ui, ctx }) {
   const [counts, setCounts] = useState(null)
   const [pickMaster, setPickMaster] = useState('')
   const [busy, err, run, setErr] = useBusy()
-  const load = () => goldenSetupApi.setup(node.uid).then((x) => {
+  // the setup data through the shared cache (preloaded on hover, shown at once when opened again); newer data
+  // replaces what is shown only while nothing was edited — load() after a save always applies it
+  const [got, gotErr, reloadSetup] = useDialogData(goldenSetupKey(node.uid), () => goldenSetupApi.setup(node.uid))
+  const apply = (x) => {
     setD(x); setSt(build(x))
     setStep((s) => s || START[ui] || (x.opened_from === 'survivorship' ? 5 : 1))
-  }).catch((e) => setErr(e.message))
-  useEffect(() => { load() }, [node.uid])  // eslint-disable-line react-hooks/exhaustive-deps
+  }
+  const edited = useRef(false)
+  edited.current = !!(d && st && JSON.stringify(st) !== JSON.stringify(build(d)))
+  useEffect(() => { if (got && !edited.current) apply(got) }, [got])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (gotErr) setErr(gotErr) }, [gotErr])  // eslint-disable-line react-hooks/exhaustive-deps
+  const load = () => reloadSetup().then((x) => { if (x) apply(x) }).catch((e) => setErr(e.message))
   const trainRun = useRun({ uid: d?.match?.uid }, { uid: d?.train_action })
-  useEffect(() => { if (trainRun.done) load() }, [trainRun.done])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (trainRun.doneHere) load() }, [trainRun.doneHere])  // eslint-disable-line react-hooks/exhaustive-deps
   const set = (patch) => setSt((x) => ({ ...x, ...patch }))
 
   const assigned = !!d?.master
@@ -115,8 +124,10 @@ export default function GoldenSetupDialog({ node, ui, ctx }) {
   })
   const survBody = () => ({ golden_type: st.gtype, sources, rules: survCfgs() })
 
-  // live counts for step 3 (and the step tile)
-  const countSig = st && match ? JSON.stringify([st.filters, st.blocking, sources, rows.map((r) => [r.name, r.mapping, r.cleaning])]) : ''
+  // live counts for step 3 (and the step tile): counted once step 3 has been opened
+  const onStep3 = useRef(false)
+  if (step === 3) onStep3.current = true
+  const countSig = st && match && onStep3.current ? JSON.stringify([st.filters, st.blocking, sources, rows.map((r) => [r.name, r.mapping, r.cleaning])]) : ''
   useEffect(() => {
     if (!countSig) return
     setCounts(null)
@@ -129,27 +140,37 @@ export default function GoldenSetupDialog({ node, ui, ctx }) {
   }
 
   const save = (thenRun) => run(async () => {
-    if (match?.can_edit) await matchingApi.saveMatchRule(match.uid, { ...matchBody(), expected: match.modified_at })
-    if (surv?.can_edit) await survivorshipApi.saveRule(surv.uid, { ...survBody(), expected: surv.modified_at })
+    await Promise.all([   // the two rules are independent: saved at the same time
+      match?.can_edit && matchingApi.saveMatchRule(match.uid, { ...matchBody(), expected: match.modified_at }),
+      surv?.can_edit && survivorshipApi.saveRule(surv.uid, { ...survBody(), expected: surv.modified_at })])
     if (d.processing?.can_edit && procOf(st) !== (d.processing.mode || 'one_machine')) await goldenSetupApi.processing(d.master.uid, procOf(st))
     const msg = `Golden record setup of ${d.master.name} saved — the next run re-matches every record (preview first)`
-    if (thenRun) { ctx.notify(msg); ctx.reload(); ctx.open('run_matching', { node: { uid: d.master.uid, name: d.master.name } }) } else ctx.done(msg)
+    if (thenRun) { ctx.notify(msg); ctx.refresh(); ctx.open('run_matching', { node: { uid: d.master.uid, name: d.master.name } }) } else ctx.done(msg)
   })
   // the model is trained on the saved Match Rule: with unsaved changes (e.g. the strategy just switched to
   // Splink) both rules are saved first
   const dirty = JSON.stringify(st) !== JSON.stringify(build(d))
   const train = () => run(async () => {
     if (dirty || d.match.method !== 'splink') {
-      if (match?.can_edit) await matchingApi.saveMatchRule(match.uid, { ...matchBody(), expected: match.modified_at })
-      if (surv?.can_edit) await survivorshipApi.saveRule(surv.uid, { ...survBody(), expected: surv.modified_at })
+      await Promise.all([
+        match?.can_edit && matchingApi.saveMatchRule(match.uid, { ...matchBody(), expected: match.modified_at }),
+        surv?.can_edit && survivorshipApi.saveRule(surv.uid, { ...survBody(), expected: surv.modified_at })])
       await load()
       ctx.notify('Golden record setup saved — training the model on the saved rule')
     }
     await trainRun.start({ activate: false })
   })
-  const assign = () => run(async () => { const x = await goldenSetupApi.assign(node.uid, pickMaster); setD(x); setSt(build(x)); ctx.reload() })
+  const assign = () => run(async () => { const x = await goldenSetupApi.assign(node.uid, pickMaster); setD(x); setSt(build(x)); ctx.refresh() })
 
-  const setRow = (key, patch) => set({ rows: st.rows.map((r) => (r.key === key ? { ...r, ...patch } : r)) })
+  // a Table added as a source: its columns are fetched now (the setup data only has the sources' columns)
+  const ensureColumns = (u) => {
+    if (!srcBy[u] || srcBy[u].columns != null) return
+    goldenSetupApi.tableColumns([u]).then((got) => setD((x) => ({ ...x, tables: x.tables.map((t) => got.find((g) => g.uid === t.uid) || t) })))
+      .catch((e) => setErr(e.message))
+  }
+  // patch: an object, or a function of the current row (memoized cells keep an older closure; the row itself is
+  // always read from the current state)
+  const setRow = (key, patch) => setSt((x) => ({ ...x, rows: x.rows.map((r) => (r.key === key ? { ...r, ...(typeof patch === 'function' ? patch(r) : patch) } : r)) }))
   const setGtype = (uid) => {
     const props = d.type_props[uid] || []
     const old = Object.fromEntries(st.rows.filter((r) => r.golden).map((r) => [r.name, r]))
@@ -213,7 +234,7 @@ export default function GoldenSetupDialog({ node, ui, ctx }) {
                 {sources.map((u, i) => <span key={u} className="chip src">{i + 1} · {srcBy[u]?.label || u}
                   {canEdit && <button className="ib ghost" style={{ width: 18, height: 18 }} onClick={() => set({ sources: sources.filter((x) => x !== u) })} aria-label={`Remove source ${srcBy[u]?.label}`}>×</button>}</span>)}
                 {!assigned && <span style={{ fontSize: 12, color: 'var(--red)' }}>no sources yet</span>}
-                {canEdit && <Select className="in sm dashed" value="" onChange={(e) => e.target.value && set({ sources: [...sources, e.target.value] })} aria-label="Add a source table">
+                {canEdit && <Select className="in sm dashed" value="" onChange={(e) => { if (e.target.value) { set({ sources: [...sources, e.target.value] }); ensureColumns(e.target.value) } }} aria-label="Add a source table">
                   <option value="">+ Table</option>{d.tables.filter((t) => !sources.includes(t.uid)).map((t) => <option key={t.uid} value={t.uid}>{t.label}</option>)}</Select>}
               </div></div>
           </div>
@@ -229,7 +250,7 @@ export default function GoldenSetupDialog({ node, ui, ctx }) {
                   {r.golden ? <span className="ptag">{r.ptype}</span> : <span className="badge b-grey" title="Used for matching only — not a property of the golden record">match only</span>}
                   {!r.golden && canEdit && <button className="lnk" style={{ fontSize: 11.5, marginLeft: 8, color: 'var(--red)' }} onClick={() => set({ rows: st.rows.filter((x) => x.key !== r.key) })}>remove</button>}</td>
                 {sources.map((u) => <MapCell key={u} row={r} src={srcBy[u]} col={r.mapping[u] || ''} canEdit={canEdit}
-                  onChange={(v) => setRow(r.key, { mapping: { ...r.mapping, [u]: v } })} />)}
+                  onChange={(v) => setRow(r.key, (row) => ({ mapping: { ...row.mapping, [u]: v } }))} />)}
               </tr>)}</tbody></table></div>
           {canEdit && match && <div className="row" style={{ gap: 10, fontSize: 12.5 }}>
             <button className="btn" style={{ minHeight: 30 }} onClick={() => set({ rows: [...st.rows, { key: `new:${Date.now()}`, name: '', ptype: '', golden: false, mapping: {}, cleaning: ['Trim', 'Lower-case'], compare: '', fieldUid: null, cleaned: false }] })}><Icon name="plus" size={13} />Match-only property</button>
@@ -320,7 +341,9 @@ export default function GoldenSetupDialog({ node, ui, ctx }) {
   )
 }
 
-function MapCell({ row, src, col, canEdit, onChange }) {
+// One cell of the mapping grid (properties × sources): drawn again only when its own value changes, so typing
+// in a large setup stays smooth.
+const MapCell = memo(function MapCell({ row, src, col, canEdit, onChange }) {
   return (
     <td>
       <Select className={`in sm mono ${col ? '' : 'unmapped'}`} value={col} disabled={!canEdit} onChange={(e) => onChange(e.target.value)} aria-label={`${row.name || 'property'} from ${src?.label}`}>
@@ -328,7 +351,7 @@ function MapCell({ row, src, col, canEdit, onChange }) {
       {!col && <div className="gs-cellnote">does not feed {row.name || 'it'}</div>}
     </td>
   )
-}
+}, (a, b) => a.col === b.col && a.src === b.src && a.canEdit === b.canEdit && a.row.name === b.row.name)
 
 function CleanExamples({ ruleUid, row, sources }) {
   const [res, setRes] = useState(null)

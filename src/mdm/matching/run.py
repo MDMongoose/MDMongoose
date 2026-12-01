@@ -522,16 +522,37 @@ def record_matching(repo, record_uid: str) -> dict:
             "members": [_rec_ref(spec, r) for r in members], "pairs": pairs}
 
 
-def review_queue(repo, rule_uid: str, limit: int = 200) -> dict:
-    spec = load_spec(repo, rule_uid)
-    rows = []
-    nodes = decisions(repo, spec)
+OPEN_FILTER = {"name": "Status", "ptype": "String", "values": ["", STATUS_OPEN]}
+DECIDED_FILTER = {"name": "Status", "ptype": "String", "values": [STATUS_SAME, STATUS_NOT]}
+
+
+def review_counts(repo, spec: MatchSpec) -> tuple[int, int]:
+    """(open, decided) Match Pairs of the rule: two count statements, nothing else is read."""
+    if not spec.pairs_folder:
+        return 0, 0
+    f = spec.pairs_folder["uid"]
+    return repo.count_children(f, filters=[OPEN_FILTER]), repo.count_children(f, filters=[DECIDED_FILTER])
+
+
+def review_pairs(repo, spec: MatchSpec, part: str = "open", limit: int = 200, offset: int = 0) -> list[dict]:
+    """One page of the review queue, sorted and limited by the database: open pairs by score (highest first),
+    decided pairs by the time of the decision (newest first)."""
+    if not spec.pairs_folder:
+        return []
+    if part == "open":
+        sort, filt = {"name": "Score", "ptype": "Number", "dir": -1}, OPEN_FILTER
+    else:
+        sort, filt = {"name": "Decided At", "ptype": "String", "dir": -1}, DECIDED_FILTER
+    nodes = [n for n in repo.children(spec.pairs_folder["uid"], offset=offset, limit=limit, sort=sort, filters=[filt])
+             if K.NT_MATCH_PAIR in n["types"] and (n["properties"] or {}).get("Record A")
+             and (n["properties"] or {}).get("Record B")]
     uids = set()
-    for n in nodes.values():
+    for n in nodes:
         p = n["properties"] or {}
         uids |= {p.get("Record A"), p.get("Record B")}
     recs = repo.get_many([u for u in uids if u])
-    for n in nodes.values():
+    rows = []
+    for n in nodes:
         p = n["properties"] or {}
         ra, rb = recs.get(p.get("Record A")), recs.get(p.get("Record B"))
         rows.append({"uid": n["uid"], "a": _rec_ref(spec, ra) if ra else {"uid": p.get("Record A"), "label": "(deleted)"},
@@ -539,12 +560,21 @@ def review_queue(repo, rule_uid: str, limit: int = 200) -> dict:
                      "score": _float(p.get("Score")), "status": STATUS_LABELS.get(p.get("Status"), "Open"),
                      "reason": p.get("Reason"), "by": p.get("Decided By"), "at": p.get("Decided At"),
                      "comment": p.get("Comment"), "modified_at": n.get("modified_at")})
-    open_ = sorted([r for r in rows if r["status"] == "Open"], key=lambda r: -(r["score"] or 0))
-    decided = sorted([r for r in rows if r["status"] != "Open"], key=lambda r: r["at"] or "", reverse=True)
-    return {"rule": {"uid": spec.uid, "name": spec.rule["name"], "method": METHOD_LABELS[spec.method],
-                     "link": spec.link_threshold, "review": spec.review_threshold,
-                     "pairs_folder": (spec.pairs_folder or {}).get("uid")},
-            "open": open_[:limit], "open_count": len(open_), "decided": decided[:limit], "decided_count": len(decided)}
+    return rows
+
+
+def review_queue(repo, rule_uid: str, limit: int = 200, parts: tuple[str, ...] = ("open", "decided"),
+                 counts: bool = True) -> dict:
+    """The rule's review queue: the first `limit` pairs of each part asked for, and the totals."""
+    spec = load_spec(repo, rule_uid)
+    out = {"rule": {"uid": spec.uid, "name": spec.rule["name"], "method": METHOD_LABELS[spec.method],
+                    "link": spec.link_threshold, "review": spec.review_threshold,
+                    "pairs_folder": (spec.pairs_folder or {}).get("uid")}}
+    for part in parts:
+        out[part] = review_pairs(repo, spec, part, limit)
+    if counts:
+        out["open_count"], out["decided_count"] = review_counts(repo, spec)
+    return out
 
 
 def train(repo, rule_uid: str, user: str = "mdm_match_train", activate: bool = False) -> dict:

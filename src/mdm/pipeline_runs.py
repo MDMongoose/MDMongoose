@@ -26,8 +26,8 @@ def run_update(pipeline_id: str, w=None, poll: int = 10, max_wait: int = 2 * 360
     """Starts an update (start_kw: refresh_selection, full_refresh_selection, ...) once no other update runs,
     waits for it and returns its final state (COMPLETED | FAILED | CANCELED)."""
     if w is None:
-        from databricks.sdk import WorkspaceClient
-        w = WorkspaceClient()
+        from mdm import workspace
+        w = workspace.client()
     deadline = time.time() + max_wait
     while True:
         busy = _active(w, pipeline_id)
